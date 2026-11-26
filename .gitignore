@@ -1,3 +1,6 @@
 files-mapping.json
+files-mapping-*.json
 token.json
+token-*.json
+*.bak
 .env
