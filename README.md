@@ -583,6 +583,29 @@ Share an uploaded file with one or more email addresses.
 
 **Note:** The file must have been previously uploaded using the `upload` command. The command uses the local file path to look up the corresponding Google Drive file ID from the mapping.
 
+### pick
+
+Grant the CLI access to existing Drive files it did not create, through the Google Picker (Python only).
+
+With the `drive.file` scope, `export`/`pull` fail with `appNotAuthorizedToFile` on files this tool did not create. `pick` serves a one-shot Picker page on `127.0.0.1`, opens it in the browser, and waits until you select the file(s) and click **Select**. The grant is permanent; afterwards `export`/`pull` work as usual.
+
+```bash
+./cli pick [file_ids...] [options]
+```
+
+| Option | Description |
+|--------|-------------|
+| `--app-id` | Cloud project number of the OAuth client (the app number in the `appNotAuthorizedToFile` error). Default: derived from the token's `client_id`, or `GDRIVE_PICKER_APP_ID` |
+| `--api-key` | Google API key for the Picker, if required (or `GDRIVE_PICKER_API_KEY`) |
+| `--token-path`, `-t` | Path to the OAuth token (default: `token.json`) |
+| `--token-server` | Token server URL (default: the one saved in the token file) |
+| `--timeout` | Seconds to wait for a selection (default: 600) |
+
+```bash
+./cli pick 1WGeBWRub7X9Q3KViOQmEFr_ZWnnuB3dFxSlDArWMSuc --app-id 618941667456 --token-path token-adc.json
+./cli export 1WGeBWRub7X9Q3KViOQmEFr_ZWnnuB3dFxSlDArWMSuc doc.md --token-path token-adc.json
+```
+
 ## Supported Export Formats
 
 | Format | Extension | Document Types |

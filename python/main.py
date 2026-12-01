@@ -2579,6 +2579,100 @@ def list_drives(
         print(f"Total: {len(all_drives)} shared drive(s)")
 
 
+def _fresh_access_token(token_path: Optional[str], token_server: Optional[str]) -> str:
+    """Return a freshly refreshed access token for the saved login."""
+    path = token_path or DEFAULT_TOKEN_PATH
+    with open(path, "r") as f:
+        token_data = json.load(f)
+    server_url = token_server or token_data.get("token_server")
+    if server_url:
+        creds = _refresh_token_via_server(token_path, server_url)
+    else:
+        creds = get_credentials(None, token_path, None)
+        creds.refresh(Request())
+    if not creds or not creds.token:
+        raise RuntimeError("Could not refresh the access token. Run 'gdrive login' first.")
+    return creds.token
+
+
+@app.command()
+def pick(
+    file_ids: Annotated[
+        Optional[list[str]],
+        typer.Argument(help="Drive file IDs to preselect in the Picker (optional)")
+    ] = None,
+    app_id: Annotated[
+        Optional[str],
+        typer.Option(
+            "--app-id",
+            help="Cloud project number of the OAuth client (the 'app' in appNotAuthorizedToFile errors). "
+                 "Default: derived from the token's client_id, or GDRIVE_PICKER_APP_ID env var"
+        )
+    ] = None,
+    api_key: Annotated[
+        Optional[str],
+        typer.Option("--api-key", help="Google API key for the Picker (or GDRIVE_PICKER_API_KEY env var)")
+    ] = None,
+    token_path: Annotated[
+        Optional[str],
+        typer.Option(
+            "--token-path",
+            "-t",
+            help=f"Path to OAuth token. Default: {DEFAULT_TOKEN_PATH}"
+        )
+    ] = None,
+    token_server: Annotated[
+        Optional[str],
+        typer.Option("--token-server", help="Token server URL (default: the one saved in the token file)")
+    ] = None,
+    timeout: Annotated[
+        int,
+        typer.Option("--timeout", help="Seconds to wait for a selection")
+    ] = 600,
+):
+    """Grant this app access to existing Drive files through the Google Picker.
+
+    The drive.file scope only reaches files this tool created or files you
+    picked. Run this once per file you did not create (fixes
+    'appNotAuthorizedToFile'), then export/pull it as usual.
+
+    Examples:
+        python main.py pick 1WGeBWRub7X9Q3KViOQmEFr_ZWnnuB3dFxSlDArWMSuc --app-id 618941667456
+    """
+    from picker import PickerSession, app_id_from_client_id, generate_picker_page, start_picker_server
+
+    path = token_path or DEFAULT_TOKEN_PATH
+    with open(path, "r") as f:
+        token_data = json.load(f)
+    resolved_app_id = (
+        app_id or os.environ.get("GDRIVE_PICKER_APP_ID") or app_id_from_client_id(token_data.get("client_id"))
+    )
+    if not resolved_app_id:
+        print("Error: cannot determine the Picker app ID; pass --app-id <cloud project number>.")
+        raise typer.Exit(code=1)
+
+    access_token = _fresh_access_token(token_path, token_server)
+    page = generate_picker_page(
+        access_token, resolved_app_id, file_ids or [], api_key or os.environ.get("GDRIVE_PICKER_API_KEY")
+    )
+    session = PickerSession(page)
+    picker_server = start_picker_server(session)
+    url = f"http://127.0.0.1:{picker_server.server_address[1]}/"
+    print(f"Opening the Google Picker at {url}")
+    webbrowser.open(url)
+
+    finished = session.done.wait(timeout)
+    picker_server.shutdown()
+    if not finished:
+        print("Timed out waiting for a selection.")
+        raise typer.Exit(code=1)
+    if not session.picked:
+        print("Nothing picked.")
+        return
+    for doc in session.picked:
+        print(f"Granted: {doc.get('id')}  {doc.get('name')}")
+
+
 @app.command()
 def server(
     port: Annotated[
