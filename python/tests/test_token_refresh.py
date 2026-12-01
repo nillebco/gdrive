@@ -202,31 +202,20 @@ class TestFetchTokenFromServer:
                 mock_refresh.assert_called_once()
                 mock_browser.assert_not_called()
 
-    def test_fetch_token_with_no_token_opens_browser(self, tmp_path):
-        """Test that _fetch_token_from_server opens browser when no token exists."""
+    def test_fetch_token_with_no_token_runs_interactive_login(self, tmp_path):
+        """Test that _fetch_token_from_server runs the adapter's interactive login when no token exists."""
         token_path = tmp_path / "token.json"
-        
-        # Mock browser and server - we'll make datetime.now() advance quickly to trigger timeout
-        with patch('main.webbrowser.open') as mock_browser:
-            with patch('main.socketserver.TCPServer') as mock_server:
-                with patch('main.datetime') as mock_datetime:
-                    # Setup mock server
-                    mock_server_instance = MagicMock()
-                    mock_server_instance.server_address = ('localhost', 12345)
-                    mock_server_instance.__enter__ = MagicMock(return_value=mock_server_instance)
-                    mock_server_instance.__exit__ = MagicMock(return_value=None)
-                    mock_server.return_value = mock_server_instance
-                    
-                    # Make time advance immediately to trigger timeout
-                    start_time = datetime.now()
-                    mock_datetime.now.side_effect = [start_time, start_time + timedelta(seconds=400)]
-                    
-                    # Simulate timeout
-                    with pytest.raises(TimeoutError):
-                        _fetch_token_from_server('http://localhost:8080', str(token_path))
-                    
-                    # Should open browser since no token exists
-                    mock_browser.assert_called_once()
+        fetched = {'token': 'new_access_token', 'refresh_token': 'refresh_123'}
+
+        with patch('token_server_adapter.create_adapter') as mock_create_adapter:
+            mock_adapter = mock_create_adapter.return_value
+            mock_adapter.fetch_token_interactive.return_value = fetched
+
+            _fetch_token_from_server('http://localhost:8080', str(token_path))
+
+            mock_create_adapter.assert_called_once_with('http://localhost:8080')
+            mock_adapter.fetch_token_interactive.assert_called_once()
+        assert json.loads(token_path.read_text())['token'] == 'new_access_token'
 
 
 class TestTokenServerRefreshEndpoint:

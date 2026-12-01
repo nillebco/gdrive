@@ -73,7 +73,7 @@ class CallbackHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"No token in callback")
 
 
-def test_health(server_url: str) -> bool:
+def check_health(server_url: str) -> bool:
     """Test the health endpoint."""
     import urllib.request
     import urllib.error
@@ -96,7 +96,7 @@ def test_health(server_url: str) -> bool:
         return False
 
 
-def test_auth_url(server_url: str, callback_url: str) -> str:
+def check_auth_url(server_url: str, callback_url: str) -> str:
     """Test generating an auth URL."""
     from urllib.parse import quote
 
@@ -111,7 +111,7 @@ def test_auth_url(server_url: str, callback_url: str) -> str:
     return auth_url
 
 
-def test_full_flow(server_url: str) -> bool:
+def check_full_flow(server_url: str) -> bool:
     """Test the full OAuth flow with a local callback server."""
     callback_url = f"http://localhost:{CALLBACK_PORT}/callback"
 
@@ -125,7 +125,7 @@ def test_full_flow(server_url: str) -> bool:
     server_thread.start()
 
     # Generate auth URL
-    auth_url = test_auth_url(server_url, callback_url)
+    auth_url = check_auth_url(server_url, callback_url)
 
     print(f"\n   Opening browser for authentication...")
     print(f"   If browser doesn't open, visit: {auth_url}")
@@ -225,7 +225,7 @@ def main():
     print(f"Server URL: {args.server_url}")
 
     # Always test health
-    if not test_health(args.server_url):
+    if not check_health(args.server_url):
         sys.exit(1)
 
     if args.health_only:
@@ -237,7 +237,7 @@ def main():
 
     # Full flow test (requires browser)
     if args.full_flow:
-        if test_full_flow(args.server_url):
+        if check_full_flow(args.server_url):
             print("\n" + "=" * 60)
             print("All tests passed! ✓")
             print("=" * 60)
