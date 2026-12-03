@@ -619,6 +619,20 @@ whole Drive.
 ./cli list "Notes by Gemini" -t token-adc.json
 ```
 
+### sheet-read / sheet-append / sheet-write
+
+Read and update a Google Sheet you picked (or created with this tool), under `drive.file` (Python only).
+The OAuth client's Cloud project needs the Google Sheets API enabled.
+
+```bash
+./cli sheet-read <spreadsheet id> "Team!A:C" -t token-adc.json                 # JSON rows, as displayed
+./cli sheet-append <spreadsheet id> "Tracker!A:N" --values '[["", "", "Internal"]]'  # after the last row, placed by Google
+./cli sheet-write <spreadsheet id> "Tracker!J42" --values '[["Done"]]'           # overwrite cells
+```
+
+Values are entered as if typed (dates and numbers parsed); text starting with `=`, `+`, `-` or `@` stays text.
+Prefer `sheet-append` for new rows: concurrent appends never overwrite each other.
+
 ## Supported Export Formats
 
 | Format | Extension | Document Types |
