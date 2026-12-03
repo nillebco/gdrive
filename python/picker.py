@@ -31,9 +31,10 @@ function onPicked(data) {
   }
 }
 function openPicker() {
-  const view = new google.picker.DocsView(google.picker.ViewId.DOCS)
-    .setIncludeFolders(true).setOwnedByMe(false);
-  if (CONFIG.fileIds.length) view.setFileIds(CONFIG.fileIds.join(","));
+  const view = new google.picker.DocsView(google.picker.ViewId.DOCS).setIncludeFolders(true);
+  if (CONFIG.fileIds.length) view.setOwnedByMe(false).setFileIds(CONFIG.fileIds.join(","));
+  else if (CONFIG.query) view.setQuery(CONFIG.query);  // all files, filtered: select them in one go
+  else view.setOwnedByMe(false);
   const builder = new google.picker.PickerBuilder()
     .addView(view)
     .setOAuthToken(CONFIG.accessToken)
@@ -60,10 +61,11 @@ def app_id_from_client_id(client_id: Optional[str]) -> Optional[str]:
 
 
 def generate_picker_page(
-    access_token: str, app_id: str, file_ids: list[str], api_key: Optional[str]
+    access_token: str, app_id: str, file_ids: list[str], api_key: Optional[str], query: Optional[str] = None
 ) -> str:
     """Render the Picker page with its configuration embedded as JSON."""
-    config = {"accessToken": access_token, "appId": app_id, "fileIds": file_ids, "apiKey": api_key}
+    config = {"accessToken": access_token, "appId": app_id, "fileIds": file_ids, "apiKey": api_key,
+              "query": query}
     # Escape "</" so the JSON can never close the surrounding <script> tag
     return PICKER_PAGE_TEMPLATE.replace("__CONFIG__", json.dumps(config).replace("</", "<\\/"))
 

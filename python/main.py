@@ -4,6 +4,7 @@ import html
 from http.server import BaseHTTPRequestHandler
 import json
 import os
+import re
 import secrets
 import socketserver
 import threading
@@ -2579,6 +2580,101 @@ def list_drives(
         print(f"Total: {len(all_drives)} shared drive(s)")
 
 
+@app.command("list")
+def list_files(
+    name: Annotated[
+        Optional[str],
+        typer.Argument(help="Only files whose name contains this text (e.g. \"Notes by Gemini\")")
+    ] = None,
+    credentials_fpath: Annotated[
+        Optional[str],
+        typer.Option(
+            "--credentials-fpath",
+            "-c",
+            help=f"Path to credentials JSON file. Can also be set via {CREDENTIALS_ENV_VAR} env var"
+        )
+    ] = None,
+    token_path: Annotated[
+        Optional[str],
+        typer.Option(
+            "--token-path",
+            "-t",
+            help=f"Path to save/load OAuth token. Can also be set via {TOKEN_ENV_VAR} env var. Default: {DEFAULT_TOKEN_PATH}"
+        )
+    ] = None,
+    token_server: Annotated[
+        Optional[str],
+        typer.Option(
+            "--token-server",
+            help="URL of token server to fetch OAuth token from (or set OAUTH_TOKEN_SERVER env var)"
+        )
+    ] = None,
+    since: Annotated[
+        Optional[str],
+        typer.Option("--since", help="Only files modified on or after this date (YYYY-MM-DD)")
+    ] = None,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", "-n", help="Maximum number of files")
+    ] = 20,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="One JSON object per file (id, name, modifiedTime, owner, url)")
+    ] = False,
+):
+    """List the Drive files this app can see, most recently modified first.
+
+    With the drive.file scope that is only what this tool created or what you
+    granted with `pick`: nothing else in your Drive is visible.
+
+    Examples:
+        python main.py list "Notes by Gemini" -t token-adc.json
+        python main.py list --since 2026-11-01 --json
+    """
+    server_url = _get_token_server(token_server)
+    if server_url:
+        _fetch_token_from_server(server_url, token_path)
+    creds = get_credentials(credentials_fpath, token_path, server_url)
+    drive = build("drive", "v3", credentials=creds)
+
+    clauses = ["trashed = false", "mimeType != 'application/vnd.google-apps.folder'"]
+    if name:
+        clauses.append("name contains '" + name.replace("\\", "\\\\").replace("'", "\\'") + "'")
+    if since:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", since):
+            print("Error: --since takes a date, YYYY-MM-DD")
+            raise typer.Exit(code=1)
+        clauses.append(f"modifiedTime >= '{since}T00:00:00Z'")
+    files, page_token = [], None
+    while len(files) < limit:
+        params = {
+            "q": " and ".join(clauses),
+            "orderBy": "modifiedTime desc",
+            "pageSize": min(100, limit - len(files)),
+            "fields": "nextPageToken, files(id, name, mimeType, modifiedTime, owners(emailAddress), webViewLink)",
+            "corpora": "allDrives",
+            "includeItemsFromAllDrives": True,
+            "supportsAllDrives": True,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        response = drive.files().list(**params).execute()
+        files.extend(response.get("files", []))
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            break
+
+    for f in files:
+        owner = (f.get("owners") or [{}])[0].get("emailAddress", "")
+        if as_json:
+            print(json.dumps({"id": f["id"], "name": f["name"], "modifiedTime": f.get("modifiedTime"),
+                              "owner": owner, "url": f.get("webViewLink")}))
+        else:
+            print(f"{f.get('modifiedTime', '')[:16]}  {f['id']}  {f['name']}" + (f"  ({owner})" if owner else ""))
+    if not files and not as_json:
+        print("No files. With drive.file, grant them first: gdrive pick --query \"...\"")
+
+
 def _fresh_access_token(token_path: Optional[str], token_server: Optional[str]) -> str:
     """Return a freshly refreshed access token for the saved login."""
     path = token_path or DEFAULT_TOKEN_PATH
@@ -2629,6 +2725,10 @@ def pick(
         int,
         typer.Option("--timeout", help="Seconds to wait for a selection")
     ] = 600,
+    query: Annotated[
+        Optional[str],
+        typer.Option("--query", "-q", help="Open the Picker already searching for this text (e.g. \"Notes by Gemini\")")
+    ] = None,
 ):
     """Grant this app access to existing Drive files through the Google Picker.
 
@@ -2638,6 +2738,7 @@ def pick(
 
     Examples:
         python main.py pick 1WGeBWRub7X9Q3KViOQmEFr_ZWnnuB3dFxSlDArWMSuc --app-id 618941667456
+        python main.py pick --query "Notes by Gemini" -t token-adc.json
     """
     from picker import PickerSession, app_id_from_client_id, generate_picker_page, start_picker_server
 
@@ -2653,7 +2754,7 @@ def pick(
 
     access_token = _fresh_access_token(token_path, token_server)
     page = generate_picker_page(
-        access_token, resolved_app_id, file_ids or [], api_key or os.environ.get("GDRIVE_PICKER_API_KEY")
+        access_token, resolved_app_id, file_ids or [], api_key or os.environ.get("GDRIVE_PICKER_API_KEY"), query
     )
     session = PickerSession(page)
     picker_server = start_picker_server(session)

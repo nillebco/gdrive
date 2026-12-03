@@ -36,3 +36,9 @@ def test_picker_server_records_picked_files():
         assert session.picked == [{"id": "fileA", "name": "Doc"}]
     finally:
         server.shutdown()
+
+
+def test_generate_picker_page_embeds_query():
+    page = generate_picker_page("tok", "123", [], None, "Notes by Gemini")
+    assert '"query": "Notes by Gemini"' in page
+    assert "view.setQuery(CONFIG.query)" in page

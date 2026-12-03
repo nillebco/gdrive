@@ -600,10 +600,23 @@ With the `drive.file` scope, `export`/`pull` fail with `appNotAuthorizedToFile` 
 | `--token-path`, `-t` | Path to the OAuth token (default: `token.json`) |
 | `--token-server` | Token server URL (default: the one saved in the token file) |
 | `--timeout` | Seconds to wait for a selection (default: 600) |
+| `--query`, `-q` | Open the Picker already searching for this text, to select a batch in one go |
 
 ```bash
 ./cli pick 1WGeBWRub7X9Q3KViOQmEFr_ZWnnuB3dFxSlDArWMSuc --app-id 618941667456 --token-path token-adc.json
 ./cli export 1WGeBWRub7X9Q3KViOQmEFr_ZWnnuB3dFxSlDArWMSuc doc.md --token-path token-adc.json
+./cli pick --query "Notes by Gemini" --token-path token-adc.json
+```
+
+### list
+
+List the files this app can see, most recently modified first (Python only). With `drive.file` that is only
+what the tool created or what you granted with `pick`: share a few files with an agent without opening your
+whole Drive.
+
+```bash
+./cli list ["name contains"] [--since YYYY-MM-DD] [--limit 20] [--json] [--token-path token-adc.json]
+./cli list "Notes by Gemini" -t token-adc.json
 ```
 
 ## Supported Export Formats
