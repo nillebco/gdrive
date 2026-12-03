@@ -2685,6 +2685,107 @@ def list_files(
         print("No files. With drive.file, grant them first: gdrive pick --query \"...\"")
 
 
+def _sheets(credentials_fpath: Optional[str], token_path: Optional[str], token_server: Optional[str]):
+    server_url = _get_token_server(token_server)
+    if server_url:
+        _fetch_token_from_server(server_url, token_path)
+    creds = get_credentials(credentials_fpath, token_path, server_url)
+    return build("sheets", "v4", credentials=creds).spreadsheets()
+
+
+_TOKEN_OPT = Annotated[
+    Optional[str],
+    typer.Option("--token-path", "-t", help=f"Path to the OAuth token. Default: {DEFAULT_TOKEN_PATH}")
+]
+_SERVER_OPT = Annotated[
+    Optional[str],
+    typer.Option("--token-server", help="Token server URL (default: the one saved in the token file)")
+]
+_CREDS_OPT = Annotated[
+    Optional[str],
+    typer.Option("--credentials-fpath", "-c", help=f"Path to credentials JSON file (or {CREDENTIALS_ENV_VAR})")
+]
+
+
+def _safe_cells(rows: list) -> list:
+    """Typed-in values, but text that would start a formula stays text."""
+    return [["'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@") else ("" if v is None else v)
+             for v in row] for row in rows]
+
+
+@app.command("sheet-read")
+def sheet_read(
+    spreadsheet_id: Annotated[str, typer.Argument(help="The spreadsheet's id (from its URL)")],
+    cell_range: Annotated[str, typer.Argument(help="A1 range, e.g. \"Tracker!A:O\"")],
+    credentials_fpath: _CREDS_OPT = None,
+    token_path: _TOKEN_OPT = None,
+    token_server: _SERVER_OPT = None,
+):
+    """Print a range of a Google Sheet as JSON (a list of rows), as displayed.
+
+    With drive.file, only spreadsheets you granted with `pick` (or this tool created).
+
+    Examples:
+        python main.py sheet-read 1E3r... "Team!A:C" -t token-adc.json
+    """
+    result = _sheets(credentials_fpath, token_path, token_server).values().get(
+        spreadsheetId=spreadsheet_id, range=cell_range).execute()
+    print(json.dumps({"range": result.get("range"), "values": result.get("values", [])}))
+
+
+@app.command("sheet-write")
+def sheet_write(
+    spreadsheet_id: Annotated[str, typer.Argument(help="The spreadsheet's id (from its URL)")],
+    cell_range: Annotated[str, typer.Argument(help="A1 range to write, e.g. \"Tracker!A42:N42\"")],
+    values: Annotated[str, typer.Option("--values", help="JSON list of rows, e.g. '[[\"T-042\", \"2026-12-03\"]]'")],
+    credentials_fpath: _CREDS_OPT = None,
+    token_path: _TOKEN_OPT = None,
+    token_server: _SERVER_OPT = None,
+):
+    """Write rows into a range of a Google Sheet, as if typed (dates and numbers are parsed).
+
+    A value starting with = + - or @ is written as text, never as a formula.
+
+    Examples:
+        python main.py sheet-write 1E3r... "Tracker!A42:C42" --values '[["T-042","2026-12-03","Internal"]]'
+    """
+    rows = json.loads(values)
+    if not isinstance(rows, list) or not all(isinstance(r, list) for r in rows):
+        print("Error: --values must be a JSON list of rows (lists)")
+        raise typer.Exit(code=1)
+    safe = _safe_cells(rows)
+    result = _sheets(credentials_fpath, token_path, token_server).values().update(
+        spreadsheetId=spreadsheet_id, range=cell_range, valueInputOption="USER_ENTERED",
+        body={"values": safe}).execute()
+    print(json.dumps({"updatedRange": result.get("updatedRange"), "updatedCells": result.get("updatedCells", 0)}))
+
+
+@app.command("sheet-append")
+def sheet_append(
+    spreadsheet_id: Annotated[str, typer.Argument(help="The spreadsheet's id (from its URL)")],
+    cell_range: Annotated[str, typer.Argument(help="The table to append to, e.g. \"Tracker!A:N\"")],
+    values: Annotated[str, typer.Option("--values", help="JSON list of rows")],
+    credentials_fpath: _CREDS_OPT = None,
+    token_path: _TOKEN_OPT = None,
+    token_server: _SERVER_OPT = None,
+):
+    """Append rows after the last row of a table, as if typed. Google places them server-side, so
+    concurrent appends never overwrite each other. Text starting with = + - @ stays text.
+
+    Examples:
+        python main.py sheet-append 1E3r... "Tracker!A:N" --values '[["", "", "Internal", "Action"]]'
+    """
+    rows = json.loads(values)
+    if not isinstance(rows, list) or not all(isinstance(r, list) for r in rows):
+        print("Error: --values must be a JSON list of rows (lists)")
+        raise typer.Exit(code=1)
+    result = _sheets(credentials_fpath, token_path, token_server).values().append(
+        spreadsheetId=spreadsheet_id, range=cell_range, valueInputOption="USER_ENTERED",
+        insertDataOption="INSERT_ROWS", body={"values": _safe_cells(rows)}).execute()
+    updates = result.get("updates", {})
+    print(json.dumps({"updatedRange": updates.get("updatedRange"), "updatedRows": updates.get("updatedRows", 0)}))
+
+
 def _fresh_access_token(token_path: Optional[str], token_server: Optional[str]) -> str:
     """Return a freshly refreshed access token for the saved login."""
     path = token_path or DEFAULT_TOKEN_PATH
