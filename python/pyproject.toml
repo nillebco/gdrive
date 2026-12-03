@@ -11,6 +11,18 @@ dependencies = [
     "typer>=0.20.0",
 ]
 
+# `uv tool install "git+https://github.com/nillebco/gdrive#subdirectory=python"` puts a `gdrive`
+# command on the PATH (macOS, Linux and Windows); `uv run main.py` keeps working from a checkout.
+[project.scripts]
+gdrive = "main:app"
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["main", "picker", "token_server_adapter"]
+
 [dependency-groups]
 dev = [
     "pytest>=9.0.2",

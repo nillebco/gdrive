@@ -51,6 +51,15 @@ def _get_token_server(token_server: Optional[str]) -> Optional[str]:
     return os.environ.get(TOKEN_SERVER_ENV_VAR)
 
 
+def _saved_token_server(token_path: Optional[str]) -> Optional[str]:
+    """The token server a token was obtained from (saved in the token file at login)."""
+    try:
+        with open(token_path or DEFAULT_TOKEN_PATH, "r") as f:
+            return json.load(f).get("token_server")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 class FileRecord(BaseModel):
     """Record of a file operation (upload or export)."""
     local_path: str
@@ -448,7 +457,8 @@ def get_credentials(
         token_server: Token server URL (for server-side token refresh)
     """
     # If using token server, try to load existing token first (no credentials file needed)
-    server_url = token_server or _get_token_server(None)
+    # A token obtained from a token server keeps refreshing through it: no client secret needed
+    server_url = token_server or _get_token_server(None) or _saved_token_server(token_path)
     if server_url:
         # Try to load existing token from token server
         existing_creds = _load_token(token_path, token_server=server_url)
