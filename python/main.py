@@ -10,6 +10,7 @@ import socketserver
 import threading
 from typing import Annotated, Optional
 from urllib.parse import parse_qs, urlparse
+import urllib.request
 import webbrowser
 
 import typer
@@ -2784,6 +2785,138 @@ def sheet_append(
         insertDataOption="INSERT_ROWS", body={"values": _safe_cells(rows)}).execute()
     updates = result.get("updates", {})
     print(json.dumps({"updatedRange": updates.get("updatedRange"), "updatedRows": updates.get("updatedRows", 0)}))
+
+
+def _presentations(credentials_fpath: Optional[str], token_path: Optional[str], token_server: Optional[str]):
+    server_url = _get_token_server(token_server)
+    if server_url:
+        _fetch_token_from_server(server_url, token_path)
+    creds = get_credentials(credentials_fpath, token_path, server_url)
+    return build("slides", "v1", credentials=creds).presentations()
+
+
+def _element_text(element: dict) -> str:
+    """The plain text of a shape, or "[table]" / "" for other page elements."""
+    if "table" in element:
+        return "[table]"
+    runs = element.get("shape", {}).get("text", {}).get("textElements", [])
+    return "".join(r.get("textRun", {}).get("content", "") for r in runs).strip()
+
+
+def _slides_outline(presentation: dict) -> list[str]:
+    """One line per slide, then one indented line per element that holds text."""
+    lines = [f"{presentation.get('title', '')}  revision {presentation.get('revisionId', '')}"]
+    for number, slide in enumerate(presentation.get("slides", []), 1):
+        lines.append(f"--- slide {number} ({slide['objectId']})")
+        for element in slide.get("pageElements", []):
+            text = _element_text(element)
+            if text:
+                lines.append(f"  [{element['objectId']}] {text[:300]!r}")
+    return lines
+
+
+def _resolve_slide(presentation: dict, slide: str) -> str:
+    """A slide's object id from its 1-based number or its object id."""
+    ids = [s["objectId"] for s in presentation.get("slides", [])]
+    if slide in ids:
+        return slide
+    if slide.isdigit() and 1 <= int(slide) <= len(ids):
+        return ids[int(slide) - 1]
+    raise ValueError(f"No slide {slide!r}: give a number from 1 to {len(ids)} or an object id")
+
+
+def _parse_slide_requests(raw: str) -> list:
+    """A batchUpdate request list from JSON: a list, or an object with a "requests" list."""
+    data = json.loads(raw)
+    requests = data.get("requests") if isinstance(data, dict) else data
+    if not isinstance(requests, list) or not all(isinstance(r, dict) for r in requests):
+        raise ValueError("requests must be a JSON list of Slides API request objects")
+    return requests
+
+
+@app.command("slides-read")
+def slides_read(
+    presentation_id: Annotated[str, typer.Argument(help="The presentation's id (from its URL)")],
+    as_json: Annotated[bool, typer.Option("--json", help="Print the whole presentation as JSON")] = False,
+    credentials_fpath: _CREDS_OPT = None,
+    token_path: _TOKEN_OPT = None,
+    token_server: _SERVER_OPT = None,
+):
+    """Print a Google Slides deck: its revision, then each slide's object ids and text.
+
+    With drive.file, only presentations you granted with `pick` (or this tool created).
+    Use --json for the full structure (text indices, styles, sizes) before a slides-update.
+
+    Examples:
+        python main.py slides-read 18_y... -t token-adc.json
+    """
+    presentation = _presentations(credentials_fpath, token_path, token_server).get(
+        presentationId=presentation_id).execute()
+    print(json.dumps(presentation) if as_json else "\n".join(_slides_outline(presentation)))
+
+
+@app.command("slides-update")
+def slides_update(
+    presentation_id: Annotated[str, typer.Argument(help="The presentation's id (from its URL)")],
+    requests_json: Annotated[
+        Optional[str], typer.Option("--requests", help="JSON list of Slides API batchUpdate requests")
+    ] = None,
+    requests_file: Annotated[
+        Optional[str], typer.Option("--requests-file", help="File holding the JSON requests")
+    ] = None,
+    revision: Annotated[
+        Optional[str],
+        typer.Option("--revision", help="Fail instead of overwriting if the deck changed since this revision")
+    ] = None,
+    credentials_fpath: _CREDS_OPT = None,
+    token_path: _TOKEN_OPT = None,
+    token_server: _SERVER_OPT = None,
+):
+    """Apply Slides API batchUpdate requests to a deck, all or nothing.
+
+    Pass --revision (from slides-read) when others may be editing: Google then refuses the
+    whole batch if anyone saved in between, instead of applying it on shifted text.
+
+    Examples:
+        python main.py slides-update 18_y... --revision ABC --requests '[{"replaceAllText": {...}}]'
+    """
+    if (requests_json is None) == (requests_file is None):
+        print("Error: give exactly one of --requests or --requests-file")
+        raise typer.Exit(code=1)
+    if requests_file:
+        with open(requests_file, "r") as f:
+            requests_json = f.read()
+    body: dict = {"requests": _parse_slide_requests(requests_json or "")}
+    if revision:
+        body["writeControl"] = {"requiredRevisionId": revision}
+    result = _presentations(credentials_fpath, token_path, token_server).batchUpdate(
+        presentationId=presentation_id, body=body).execute()
+    print(json.dumps({"replies": len(result.get("replies", [])),
+                      "revision": result.get("writeControl", {}).get("requiredRevisionId")}))
+
+
+@app.command("slides-thumbnail")
+def slides_thumbnail(
+    presentation_id: Annotated[str, typer.Argument(help="The presentation's id (from its URL)")],
+    slide: Annotated[str, typer.Argument(help="Slide number (1-based) or object id")],
+    output: Annotated[str, typer.Argument(help="Where to save the PNG")],
+    credentials_fpath: _CREDS_OPT = None,
+    token_path: _TOKEN_OPT = None,
+    token_server: _SERVER_OPT = None,
+):
+    """Save a large PNG rendering of one slide, to check an edit as people will see it.
+
+    Examples:
+        python main.py slides-thumbnail 18_y... 8 slide8.png -t token-adc.json
+    """
+    presentations = _presentations(credentials_fpath, token_path, token_server)
+    presentation = presentations.get(presentationId=presentation_id, fields="slides.objectId").execute()
+    page_id = _resolve_slide(presentation, slide)
+    thumbnail = presentations.pages().getThumbnail(
+        presentationId=presentation_id, pageObjectId=page_id,
+        thumbnailProperties_thumbnailSize="LARGE").execute()
+    urllib.request.urlretrieve(thumbnail["contentUrl"], output)
+    print(output)
 
 
 def _fresh_access_token(token_path: Optional[str], token_server: Optional[str]) -> str:

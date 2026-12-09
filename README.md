@@ -633,6 +633,22 @@ The OAuth client's Cloud project needs the Google Sheets API enabled.
 Values are entered as if typed (dates and numbers parsed); text starting with `=`, `+`, `-` or `@` stays text.
 Prefer `sheet-append` for new rows: concurrent appends never overwrite each other.
 
+### slides-read / slides-update / slides-thumbnail
+
+Read and edit a Google Slides deck you picked, in place: same file, same link, layout kept (Python only).
+The OAuth client's Cloud project needs the Google Slides API enabled.
+
+```bash
+./cli slides-read <presentation id> -t token-adc.json            # revision, then each slide's object ids and text
+./cli slides-read <presentation id> --json > deck.json           # full structure: text indices, styles, sizes
+./cli slides-update <presentation id> --revision <rev> --requests-file reqs.json   # batchUpdate, all or nothing
+./cli slides-thumbnail <presentation id> 8 slide8.png            # PNG of slide 8 (number or object id)
+```
+
+`slides-update` takes a list of [Slides API requests](https://developers.google.com/workspace/slides/api/reference/rest/v1/presentations/request).
+When others edit the deck too, pass the `--revision` printed by `slides-read`: Google refuses the batch if anyone saved since, so text indices never land on shifted content.
+To nest bullets in an existing list, remove its bullets first (`deleteParagraphBullets`), insert the text with leading tabs, then `createParagraphBullets`.
+
 ## Supported Export Formats
 
 | Format | Extension | Document Types |
