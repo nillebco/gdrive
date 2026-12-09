@@ -71,7 +71,9 @@ def test_get_oauth_client_config_prefers_installed() -> None:
         "installed": {"client_id": "i"},
         "web": {"client_id": "w"},
     }
-    assert _get_oauth_client_config(data)["client_id"] == "i"
+    config = _get_oauth_client_config(data)
+    assert config is not None
+    assert config["client_id"] == "i"
 
 
 def test_get_oauth_client_config_none() -> None:

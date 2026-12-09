@@ -4,10 +4,9 @@ With the drive.file scope, the Drive API only reaches files the app created or
 files the user explicitly picked through the Google Picker. This module serves a
 one-shot Picker page on localhost and returns what the user picked.
 """
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
-from typing import Optional
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PICKER_PAGE_TEMPLATE = """<!doctype html>
 <html><head><meta charset="utf-8"><title>gdrive pick</title>
@@ -52,7 +51,7 @@ function openPicker() {
 """
 
 
-def app_id_from_client_id(client_id: Optional[str]) -> Optional[str]:
+def app_id_from_client_id(client_id: str | None) -> str | None:
     """Derive the Cloud project number (Picker app ID) from an OAuth client ID."""
     if not client_id:
         return None
@@ -61,7 +60,7 @@ def app_id_from_client_id(client_id: Optional[str]) -> Optional[str]:
 
 
 def generate_picker_page(
-    access_token: str, app_id: str, file_ids: list[str], api_key: Optional[str], query: Optional[str] = None
+    access_token: str, app_id: str, file_ids: list[str], api_key: str | None, query: str | None = None
 ) -> str:
     """Render the Picker page with its configuration embedded as JSON."""
     config = {"accessToken": access_token, "appId": app_id, "fileIds": file_ids, "apiKey": api_key,

@@ -8,18 +8,18 @@ This adapter supports two server implementations:
 The adapter automatically detects the server type and adapts requests/responses accordingly.
 """
 
+import contextlib
 import json
-import urllib.request
-import urllib.error
-import webbrowser
 import secrets
+import socketserver
 import threading
+import urllib.error
+import urllib.request
+import webbrowser
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler
-import socketserver
-from typing import Optional, Dict, Any, Literal
-from urllib.parse import urlparse, parse_qs, quote, urlencode
-
+from typing import Any, Literal
+from urllib.parse import parse_qs, quote, urlparse
 
 ServerType = Literal["gdrive", "nextjs", "unknown"]
 
@@ -35,7 +35,7 @@ class TokenServerAdapter:
             server_url: Base URL of the token server
         """
         self.server_url = server_url.rstrip('/')
-        self._server_type: Optional[ServerType] = None
+        self._server_type: ServerType | None = None
     
     def detect_server_type(self) -> ServerType:
         """
@@ -48,32 +48,28 @@ class TokenServerAdapter:
             return self._server_type
         
         # Try gdrive server health check
-        try:
+        with contextlib.suppress(OSError):
             req = urllib.request.Request(f"{self.server_url}/health", method='GET')
             with urllib.request.urlopen(req, timeout=3) as response:
                 if response.status == 200:
                     self._server_type = "gdrive"
                     return self._server_type
-        except Exception:
-            pass
         
         # Try to detect Next.js server by checking if /api/ping exists
-        try:
+        with contextlib.suppress(OSError):
             req = urllib.request.Request(f"{self.server_url}/api/ping", method='GET')
             with urllib.request.urlopen(req, timeout=3) as response:
                 if response.status == 200:
                     self._server_type = "nextjs"
                     return self._server_type
-        except Exception:
-            pass
         
         # Default to gdrive server (backward compatibility)
         self._server_type = "gdrive"
         return self._server_type
     
     def fetch_token_interactive(
-        self, token_path: Optional[str] = None, refresh_token: Optional[str] = None
-    ) -> Dict[str, Any]:
+        self, token_path: str | None = None, refresh_token: str | None = None
+    ) -> dict[str, Any]:
         """
         Fetch a new OAuth token, either non-interactively from a supplied refresh
         token or by opening a browser for user authentication.
@@ -102,7 +98,7 @@ class TokenServerAdapter:
         else:
             raise RuntimeError(f"Unknown server type: {server_type}")
     
-    def refresh_token(self, refresh_token: str) -> Optional[Dict[str, Any]]:
+    def refresh_token(self, refresh_token: str) -> dict[str, Any] | None:
         """
         Refresh an access token using a refresh token.
         
@@ -121,7 +117,7 @@ class TokenServerAdapter:
         else:
             return None
     
-    def _fetch_token_gdrive_server(self) -> Dict[str, Any]:
+    def _fetch_token_gdrive_server(self) -> dict[str, Any]:
         """Fetch token from gdrive server using /auth/start flow."""
         print(f"Opening browser to authenticate via {self.server_url}...")
         
@@ -158,7 +154,7 @@ class TokenServerAdapter:
                                 </html>
                             ''')
                             token_received.set()
-                        except Exception as e:
+                        except ValueError as e:
                             handler_self.send_response(400)
                             handler_self.end_headers()
                             handler_self.wfile.write(f"Error: {e}".encode())
@@ -196,7 +192,7 @@ class TokenServerAdapter:
         else:
             raise RuntimeError("Failed to receive token")
     
-    def _build_token_from_refresh(self, refresh_token: str) -> Dict[str, Any]:
+    def _build_token_from_refresh(self, refresh_token: str) -> dict[str, Any]:
         """Exchange a Next.js-issued refresh token for a full token payload.
 
         Raises RuntimeError with an actionable message if the exchange fails
@@ -232,8 +228,8 @@ class TokenServerAdapter:
         }
 
     def _fetch_token_nextjs_server(
-        self, refresh_token: Optional[str] = None
-    ) -> Dict[str, Any]:
+        self, refresh_token: str | None = None
+    ) -> dict[str, Any]:
         """
         Fetch token from Next.js server.
 
@@ -317,7 +313,7 @@ class TokenServerAdapter:
                 raise RuntimeError("Authentication cancelled")
 
 
-    def _refresh_token_gdrive_server(self, refresh_token: str) -> Optional[Dict[str, Any]]:
+    def _refresh_token_gdrive_server(self, refresh_token: str) -> dict[str, Any] | None:
         """Refresh token using gdrive server /auth/refresh endpoint."""
         refresh_url = f"{self.server_url}/auth/refresh"
         request_data = json.dumps({'refresh_token': refresh_token}).encode('utf-8')
@@ -339,14 +335,14 @@ class TokenServerAdapter:
                 error_body = e.read().decode('utf-8')
                 error_data = json.loads(error_body)
                 print(f"Token refresh failed: {error_data.get('error', 'Unknown error')}")
-            except Exception:
+            except (OSError, ValueError):
                 print(f"Token refresh failed with HTTP {e.code}")
             return None
-        except Exception as e:
+        except (OSError, ValueError) as e:
             print(f"Token refresh failed: {e}")
             return None
     
-    def _refresh_token_nextjs_server(self, refresh_token: str) -> Optional[Dict[str, Any]]:
+    def _refresh_token_nextjs_server(self, refresh_token: str) -> dict[str, Any] | None:
         """Refresh token using Next.js server /api/access endpoint."""
         access_url = f"{self.server_url}/api/access"
         request_data = json.dumps({'refresh_token': refresh_token}).encode('utf-8')
@@ -389,10 +385,10 @@ class TokenServerAdapter:
             else:
                 try:
                     print(f"Token refresh failed: {e.read().decode('utf-8')[:300]}")
-                except Exception:
+                except (OSError, ValueError):
                     print(f"Token refresh failed with HTTP {e.code}")
             return None
-        except Exception as e:
+        except (OSError, ValueError) as e:
             print(f"Token refresh failed: {e}")
             return None
 

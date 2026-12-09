@@ -4,3 +4,5 @@ token.json
 token-*.json
 *.bak
 .env
+build/
+*.egg-info/

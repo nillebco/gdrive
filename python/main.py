@@ -1,26 +1,29 @@
 import asyncio
-from datetime import datetime, timezone
+import contextlib
 import html
-from http.server import BaseHTTPRequestHandler
 import json
 import os
 import re
 import secrets
 import socketserver
-import threading
-from typing import Annotated, Optional
-from urllib.parse import parse_qs, urlparse
 import urllib.request
 import webbrowser
+from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler
+from typing import Annotated
+from urllib.parse import parse_qs, urlparse
 
 import typer
 from asyncer import asyncify
+from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials as OAuthCredentials
 from google.oauth2.service_account import Credentials as ServiceAccountCredentials
-from google_auth_oauthlib.flow import InstalledAppFlow, Flow
+from google_auth_oauthlib.flow import Flow, InstalledAppFlow
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
+from oauthlib.oauth2.rfc6749.errors import OAuth2Error
 from pydantic import BaseModel
 
 # Include openid so requested scopes match what Google returns when using userinfo.email
@@ -45,14 +48,14 @@ DEFAULT_SERVER_PORT = 8080
 pending_sessions: dict[str, dict] = {}
 
 
-def _get_token_server(token_server: Optional[str]) -> Optional[str]:
+def _get_token_server(token_server: str | None) -> str | None:
     """Get token server URL from CLI option or environment variable."""
     if token_server:
         return token_server
     return os.environ.get(TOKEN_SERVER_ENV_VAR)
 
 
-def _saved_token_server(token_path: Optional[str]) -> Optional[str]:
+def _saved_token_server(token_path: str | None) -> str | None:
     """The token server a token was obtained from (saved in the token file at login)."""
     try:
         with open(token_path or DEFAULT_TOKEN_PATH, "r") as f:
@@ -66,10 +69,10 @@ class FileRecord(BaseModel):
     local_path: str
     drive_file_id: str
     last_operation: datetime
-    source_mimetype: Optional[str] = None
-    destination_mimetype: Optional[str] = None
-    export_format: Optional[str] = None  # For exports: the format used (e.g., 'md', 'docx')
-    drive_id: Optional[str] = None  # Shared drive ID (if file is in a shared drive)
+    source_mimetype: str | None = None
+    destination_mimetype: str | None = None
+    export_format: str | None = None  # For exports: the format used (e.g., 'md', 'docx')
+    drive_id: str | None = None  # Shared drive ID (if file is in a shared drive)
 
 
 class FilesMapping(BaseModel):
@@ -78,7 +81,7 @@ class FilesMapping(BaseModel):
     exports: dict[str, FileRecord] = {}  # keyed by drive_file_id
 
 
-def _find_mapping_file(filename: str = DEFAULT_MAPPING_PATH) -> Optional[str]:
+def _find_mapping_file(filename: str = DEFAULT_MAPPING_PATH) -> str | None:
     """Find the mapping file by searching current directory and parents.
     
     Args:
@@ -103,7 +106,7 @@ def _find_mapping_file(filename: str = DEFAULT_MAPPING_PATH) -> Optional[str]:
     return None
 
 
-def _load_mapping(mapping_path: Optional[str] = None) -> FilesMapping:
+def _load_mapping(mapping_path: str | None = None) -> FilesMapping:
     """Load the files mapping from disk.
     
     If no explicit path is provided, searches for the mapping file
@@ -124,7 +127,7 @@ def _load_mapping(mapping_path: Optional[str] = None) -> FilesMapping:
     return FilesMapping()
 
 
-def _get_mapping_path(mapping_path: Optional[str] = None) -> str:
+def _get_mapping_path(mapping_path: str | None = None) -> str:
     """Get the path to use for the mapping file.
     
     If no explicit path is provided, searches for an existing mapping file
@@ -138,7 +141,7 @@ def _get_mapping_path(mapping_path: Optional[str] = None) -> str:
     return found_path or DEFAULT_MAPPING_PATH
 
 
-def _save_mapping(mapping: FilesMapping, mapping_path: Optional[str] = None):
+def _save_mapping(mapping: FilesMapping, mapping_path: str | None = None):
     """Save the files mapping to disk.
     
     If no explicit path is provided, saves to the found mapping file location
@@ -155,11 +158,11 @@ def _get_absolute_path(fpath: str) -> str:
 
 
 def _load_token(
-    token_path: Optional[str] = None,
-    client_id: Optional[str] = None,
-    client_secret: Optional[str] = None,
-    token_server: Optional[str] = None,
-) -> Optional[OAuthCredentials]:
+    token_path: str | None = None,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    token_server: str | None = None,
+) -> OAuthCredentials | None:
     """Load saved OAuth token from file or environment variable.
 
     Args:
@@ -203,7 +206,7 @@ def _load_token(
                 {**token_data, 'client_id': client_id, 'client_secret': client_secret},
                 SCOPES
             )
-        except Exception as ex:
+        except ValueError as ex:
             print("exception caught", ex)
             return None
 
@@ -220,7 +223,7 @@ def _load_token(
         return None
 
 
-def _save_token(creds: OAuthCredentials, token_path: Optional[str] = None, account_email: Optional[str] = None):
+def _save_token(creds: OAuthCredentials, token_path: str | None = None, account_email: str | None = None):
     """Save OAuth token to file for future use."""
     path = token_path or DEFAULT_TOKEN_PATH
     # Parse the credentials JSON and add account_email if provided
@@ -233,10 +236,10 @@ def _save_token(creds: OAuthCredentials, token_path: Optional[str] = None, accou
         json.dump(token_data, f, indent=2)
 
 
-def _fetch_user_email(access_token: str) -> Optional[str]:
+def _fetch_user_email(access_token: str) -> str | None:
     """Fetch the authenticated user's email from Google's userinfo API."""
-    import urllib.request
     import urllib.error
+    import urllib.request
     try:
         req = urllib.request.Request(
             "https://www.googleapis.com/oauth2/v2/userinfo",
@@ -245,11 +248,11 @@ def _fetch_user_email(access_token: str) -> Optional[str]:
         with urllib.request.urlopen(req, timeout=10) as response:
             data = json.loads(response.read().decode())
             return data.get("email")
-    except Exception:
+    except (OSError, ValueError):
         return None
 
 
-def _get_stored_account_email(token_path: Optional[str] = None) -> Optional[str]:
+def _get_stored_account_email(token_path: str | None = None) -> str | None:
     """Get the account email from the stored token."""
     path = token_path or DEFAULT_TOKEN_PATH
     if os.path.exists(path):
@@ -259,7 +262,7 @@ def _get_stored_account_email(token_path: Optional[str] = None) -> Optional[str]
     return None
 
 
-def _get_oauth_client_config(data: dict) -> Optional[dict]:
+def _get_oauth_client_config(data: dict) -> dict | None:
     """Return OAuth client config from Desktop (installed) or Web application credentials.
 
     Args:
@@ -271,7 +274,7 @@ def _get_oauth_client_config(data: dict) -> Optional[dict]:
     return data.get("installed") or data.get("web")
 
 
-def _get_client_credentials(credentials_path: Optional[str] = None) -> tuple[Optional[str], Optional[str]]:
+def _get_client_credentials(credentials_path: str | None = None) -> tuple[str | None, str | None]:
     """Extract client_id and client_secret from credentials source.
 
     Args:
@@ -298,9 +301,9 @@ def _get_client_credentials(credentials_path: Optional[str] = None) -> tuple[Opt
 
 
 def _refresh_token_via_server(
-    token_path: Optional[str],
+    token_path: str | None,
     token_server: str,
-) -> Optional[OAuthCredentials]:
+) -> OAuthCredentials | None:
     """Refresh token using the token server.
     
     Args:
@@ -342,12 +345,12 @@ def _refresh_token_via_server(
             {**token_data, 'client_id': 'placeholder', 'client_secret': 'placeholder'},
             SCOPES
         )
-    except Exception:
+    except ValueError:
         return None
 
 
 def _get_credentials_client_secret_from_dict(
-    data: dict, token_path: Optional[str] = None, token_server: Optional[str] = None
+    data: dict, token_path: str | None = None, token_server: str | None = None
 ) -> OAuthCredentials:
     """Get OAuth credentials, using cached token if available."""
     # Extract client_id and client_secret from Desktop (installed) or Web credentials
@@ -363,7 +366,8 @@ def _get_credentials_client_secret_from_dict(
 
     # Try to refresh expired token
     if creds and creds.expired and creds.refresh_token:
-        try:
+        # A failed refresh falls through to a new OAuth flow
+        with contextlib.suppress(GoogleAuthError, OSError, ValueError):
             # Check if token has a saved token_server (if not provided explicitly)
             detected_token_server = token_server
             if not detected_token_server:
@@ -386,8 +390,6 @@ def _get_credentials_client_secret_from_dict(
                 creds.refresh(Request())
                 _save_token(creds, token_path, existing_email)
                 return creds
-        except Exception:
-            pass  # Fall through to new OAuth flow
 
     # Run OAuth flow (InstalledAppFlow expects "installed"; "web" is for token server only)
     if "installed" not in data:
@@ -415,7 +417,7 @@ def _detect_credentials_type(data: dict) -> str:
 
 
 def _get_credentials_from_dict(
-    data: dict, token_path: Optional[str] = None, token_server: Optional[str] = None
+    data: dict, token_path: str | None = None, token_server: str | None = None
 ) -> OAuthCredentials | ServiceAccountCredentials:
     """Get credentials from a dict."""
     credentials_type = _detect_credentials_type(data)
@@ -448,7 +450,7 @@ def _parse_credentials_json(credentials_json: str) -> dict:
 
 
 def get_credentials(
-    fpath: Optional[str] = None, token_path: Optional[str] = None, token_server: Optional[str] = None
+    fpath: str | None = None, token_path: str | None = None, token_server: str | None = None
 ) -> OAuthCredentials | ServiceAccountCredentials:
     """Get credentials from file path or GOOGLE_CREDENTIALS environment variable.
     
@@ -518,7 +520,7 @@ MIME_TYPES = {
 }
 
 
-def _resolve_mimetype(value: Optional[str]) -> Optional[str]:
+def _resolve_mimetype(value: str | None) -> str | None:
     """Resolve a MIME type from a short alias or return as-is if it's a full MIME type."""
     if value is None:
         return None
@@ -564,7 +566,7 @@ def _resolve_drive_id(drive, drive_name: str) -> str:
     return drives[0]["id"]
 
 
-def _get_drive_id_from_options(drive, drive_id: Optional[str], drive_name: Optional[str]) -> Optional[str]:
+def _get_drive_id_from_options(drive, drive_id: str | None, drive_name: str | None) -> str | None:
     """Get drive ID from either --drive-id or --drive-name option."""
     if drive_id:
         return drive_id
@@ -573,7 +575,7 @@ def _get_drive_id_from_options(drive, drive_id: Optional[str], drive_name: Optio
     return None
 
 
-def _get_upstream_modified_time(drive, file_id: str) -> Optional[datetime]:
+def _get_upstream_modified_time(drive, file_id: str) -> datetime | None:
     """Get the modification time of a file on Google Drive."""
     try:
         response = drive.files().get(
@@ -585,9 +587,9 @@ def _get_upstream_modified_time(drive, file_id: str) -> Optional[datetime]:
         modified_time_str = response.get("modifiedTime")
         if modified_time_str:
             # Google Drive returns ISO format with Z suffix
-            return datetime.fromisoformat(modified_time_str.replace("Z", "+00:00"))
+            return datetime.fromisoformat(modified_time_str)
         return None
-    except Exception:
+    except (HttpError, ValueError):
         return None
 
 
@@ -627,15 +629,15 @@ EXPORT_MIME_TYPES = {
 
 def upload_file(
     fpath: str,
-    source_mimetype: Optional[str] = None,
-    destination_mimetype: Optional[str] = None,
-    credentials_fpath: Optional[str] = None,
-    token_path: Optional[str] = None,
-    mapping_path: Optional[str] = None,
+    source_mimetype: str | None = None,
+    destination_mimetype: str | None = None,
+    credentials_fpath: str | None = None,
+    token_path: str | None = None,
+    mapping_path: str | None = None,
     overwrite: bool = False,
-    folder_id: Optional[str] = None,
-    drive_id: Optional[str] = None,
-    token_server: Optional[str] = None,
+    folder_id: str | None = None,
+    drive_id: str | None = None,
+    token_server: str | None = None,
 ):
     """Upload a file to Google Drive (supports shared drives).
 
@@ -684,7 +686,7 @@ def upload_file(
                 last_operation = existing_record.last_operation
                 # Ensure last_operation is timezone-aware for comparison
                 if last_operation.tzinfo is None:
-                    last_operation = last_operation.replace(tzinfo=timezone.utc)
+                    last_operation = last_operation.replace(tzinfo=UTC)
                 if upstream_modified_time > last_operation:
                     import sys
                     print("Warning: The file on Google Drive was modified after your last operation.", file=sys.stderr)
@@ -709,11 +711,11 @@ def upload_file(
                 supportsAllDrives=True
             ).execute()
             # Update timestamp and mimetypes
-            existing_record.last_operation = datetime.now(timezone.utc)
+            existing_record.last_operation = datetime.now(UTC)
             existing_record.source_mimetype = source_mimetype
             existing_record.destination_mimetype = destination_mimetype
             _save_mapping(mapping, mapping_path)
-        except Exception:
+        except HttpError:
             # If update fails (e.g., file was deleted), create a new one
             result = drive.files().create(
                 body=metadata,
@@ -724,7 +726,7 @@ def upload_file(
             mapping.uploads[abs_path] = FileRecord(
                 local_path=abs_path,
                 drive_file_id=result["id"],
-                last_operation=datetime.now(timezone.utc),
+                last_operation=datetime.now(UTC),
                 source_mimetype=source_mimetype,
                 destination_mimetype=destination_mimetype,
                 drive_id=drive_id,
@@ -741,7 +743,7 @@ def upload_file(
         mapping.uploads[abs_path] = FileRecord(
             local_path=abs_path,
             drive_file_id=result["id"],
-            last_operation=datetime.now(timezone.utc),
+            last_operation=datetime.now(UTC),
             source_mimetype=source_mimetype,
             destination_mimetype=destination_mimetype,
             drive_id=drive_id,
@@ -755,11 +757,11 @@ def export_file(
     file_id: str,
     output_path: str,
     export_format: str = "md",
-    credentials_fpath: Optional[str] = None,
-    token_path: Optional[str] = None,
-    mapping_path: Optional[str] = None,
-    drive_id: Optional[str] = None,
-    token_server: Optional[str] = None,
+    credentials_fpath: str | None = None,
+    token_path: str | None = None,
+    mapping_path: str | None = None,
+    drive_id: str | None = None,
+    token_server: str | None = None,
 ) -> str:
     """Export a Google Workspace document to the specified format (supports shared drives).
 
@@ -812,7 +814,7 @@ def export_file(
     mapping.exports[file_id] = FileRecord(
         local_path=abs_output_path,
         drive_file_id=file_id,
-        last_operation=datetime.now(timezone.utc),
+        last_operation=datetime.now(UTC),
         export_format=export_format,
         drive_id=drive_id,
     )
@@ -821,11 +823,28 @@ def export_file(
     return output_path
 
 
+def _print_http_error(e: HttpError) -> None:
+    """Print a Google API error's status, details and response body."""
+    import pprint
+    print(f"  HTTP Status: {e.resp.status}")
+    print(f"  HTTP Reason: {e.resp.reason}")
+    if e.error_details:
+        print("  API Error Details:")
+        pprint.pprint(e.error_details, indent=4)
+    try:
+        error_content = json.loads(e.content)
+    except (TypeError, ValueError):
+        print(f"  Raw content: {e.content!r}")
+        return
+    print("  API Response:")
+    pprint.pprint(error_content, indent=4)
+
+
 def pull_all(
-    credentials_fpath: Optional[str] = None,
-    token_path: Optional[str] = None,
-    mapping_path: Optional[str] = None,
-    token_server: Optional[str] = None,
+    credentials_fpath: str | None = None,
+    token_path: str | None = None,
+    mapping_path: str | None = None,
+    token_server: str | None = None,
 ) -> list[str]:
     """Re-export all documents that have been previously exported.
     
@@ -885,9 +904,9 @@ def pull_all(
                         f.write(content.encode("utf-8"))
             
             # Update the timestamp in the mapping
-            record.last_operation = datetime.now(timezone.utc)
+            record.last_operation = datetime.now(UTC)
             results.append(output_path)
-        except Exception as e:
+        except (HttpError, OSError) as e:
             # Provide detailed error information
             print(f"Warning: Failed to re-export {output_path}:")
             print(f"  File ID: {file_id}")
@@ -895,27 +914,8 @@ def pull_all(
             print(f"  Error type: {type(e).__name__}")
             print(f"  Error: {e}")
             
-            # Log HTTP details if available
-            if hasattr(e, 'resp'):
-                print(f"  HTTP Status: {e.resp.status}")
-                if hasattr(e.resp, 'reason'):
-                    print(f"  HTTP Reason: {e.resp.reason}")
-            
-            # Log error details from Google API
-            if hasattr(e, 'error_details'):
-                import pprint
-                print(f"  API Error Details:")
-                pprint.pprint(e.error_details, indent=4)
-            
-            # Try to parse error content
-            if hasattr(e, 'content'):
-                try:
-                    error_content = json.loads(e.content)
-                    print(f"  API Response:")
-                    import pprint
-                    pprint.pprint(error_content, indent=4)
-                except Exception:
-                    print(f"  Raw content: {e.content}")
+            if isinstance(e, HttpError):
+                _print_http_error(e)
             
             continue
     
@@ -926,11 +926,11 @@ def pull_all(
 
 
 def push_all(
-    credentials_fpath: Optional[str] = None,
-    token_path: Optional[str] = None,
-    mapping_path: Optional[str] = None,
+    credentials_fpath: str | None = None,
+    token_path: str | None = None,
+    mapping_path: str | None = None,
     overwrite: bool = False,
-    token_server: Optional[str] = None,
+    token_server: str | None = None,
 ) -> list[str]:
     """Re-upload all files that have been previously uploaded.
     
@@ -981,7 +981,7 @@ def push_all(
                     last_operation = record.last_operation
                     # Ensure last_operation is timezone-aware for comparison
                     if last_operation.tzinfo is None:
-                        last_operation = last_operation.replace(tzinfo=timezone.utc)
+                        last_operation = last_operation.replace(tzinfo=UTC)
                     if upstream_modified_time > last_operation:
                         import sys
                         print(f"Warning: {local_path} - upstream was modified after last operation.", file=sys.stderr)
@@ -1008,10 +1008,10 @@ def push_all(
             ).execute()
             
             # Update timestamp
-            record.last_operation = datetime.now(timezone.utc)
+            record.last_operation = datetime.now(UTC)
             results.append(local_path)
             
-        except Exception as e:
+        except (HttpError, OSError) as e:
             print(f"Warning: Failed to re-upload {local_path}: {e}")
             continue
     
@@ -1026,10 +1026,10 @@ def share_file(
     emails: str,
     role: str = "reader",
     notify: bool = True,
-    credentials_fpath: Optional[str] = None,
-    token_path: Optional[str] = None,
-    mapping_path: Optional[str] = None,
-    token_server: Optional[str] = None,
+    credentials_fpath: str | None = None,
+    token_path: str | None = None,
+    mapping_path: str | None = None,
+    token_server: str | None = None,
 ) -> list[dict]:
     """Share a file on Google Drive with one or more email addresses.
     
@@ -1095,7 +1095,7 @@ def share_file(
 # Token Server Functionality
 # ============================================================================
 
-def _generate_landing_page(base_url: str, error: Optional[str] = None) -> str:
+def _generate_landing_page(base_url: str, error: str | None = None) -> str:
     """Generate the landing page HTML."""
     error_html = f'<div class="error">{html.escape(error)}</div>' if error else ''
     
@@ -1495,7 +1495,7 @@ def _generate_success_page(token: dict, session_id: str) -> str:
 </html>'''
 
 
-def _refresh_token_from_server(server_url: str, refresh_token: str) -> Optional[dict]:
+def _refresh_token_from_server(server_url: str, refresh_token: str) -> dict | None:
     """Refresh an access token using the token server.
     
     This function uses the TokenServerAdapter to support multiple server types.
@@ -1512,15 +1512,15 @@ def _refresh_token_from_server(server_url: str, refresh_token: str) -> Optional[
     try:
         adapter = create_adapter(server_url)
         return adapter.refresh_token(refresh_token)
-    except Exception as e:
+    except (OSError, ValueError) as e:
         print(f"Token refresh failed: {e}")
         return None
 
 
 def _fetch_token_from_server(
     server_url: str,
-    token_path: Optional[str] = None,
-    refresh_token: Optional[str] = None,
+    token_path: str | None = None,
+    refresh_token: str | None = None,
     force: bool = False,
 ) -> None:
     """Fetch token from a token server.
@@ -1695,7 +1695,7 @@ class TokenServerHandler(BaseHTTPRequestHandler):
 
                     # Check if there's an external callback (e.g. MCP oauth2callback)
                     session = pending_sessions.get(state)
-                    if session and session.get('callback'):
+                    if state and session and session.get('callback'):
                         from urllib.parse import quote
                         # Never put client_id/client_secret in the redirect URL (security)
                         token_safe = {k: v for k, v in token_full.items() if k not in ('client_id', 'client_secret')}
@@ -1712,11 +1712,10 @@ class TokenServerHandler(BaseHTTPRequestHandler):
                         return
                     
                     # No CLI callback, show success page
-                    if state in pending_sessions:
-                        del pending_sessions[state]
+                    pending_sessions.pop(state, None)
                     self._send_html(_generate_success_page(token_full, state or ''))
                     
-                except Exception as e:
+                except (OAuth2Error, GoogleAuthError, OSError, ValueError, Warning) as e:
                     self._send_html(_generate_landing_page(base_url, f"Failed to exchange code for token: {e}"))
                 return
             
@@ -1734,7 +1733,7 @@ class TokenServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'Not Found')
             
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — last resort: answer 500 rather than drop the connection
             import traceback
             traceback.print_exc()
             self.send_response(500)
@@ -1767,7 +1766,7 @@ class TokenServerHandler(BaseHTTPRequestHandler):
                     return
                 
                 # Get client credentials from server config
-                creds_data = _get_oauth_client_config(self.credentials)
+                creds_data = _get_oauth_client_config(self.credentials) if self.credentials else None
                 if not creds_data:
                     self._send_json({'error': 'Server credentials not configured'}, 500)
                     return
@@ -1800,8 +1799,8 @@ class TokenServerHandler(BaseHTTPRequestHandler):
                     self._send_json(response, 200)
                     return
                     
-                except Exception as e:
-                    self._send_json({'error': f'Failed to refresh token: {str(e)}'}, 401)
+                except (GoogleAuthError, ValueError) as e:
+                    self._send_json({'error': f'Failed to refresh token: {e!s}'}, 401)
                     return
             
             # 404 for other POST requests
@@ -1810,7 +1809,7 @@ class TokenServerHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'Not Found')
             
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 — last resort: answer 500 rather than drop the connection
             import traceback
             traceback.print_exc()
             self.send_response(500)
@@ -1819,7 +1818,7 @@ class TokenServerHandler(BaseHTTPRequestHandler):
             self.wfile.write(f"Internal Server Error: {e}".encode())
 
 
-def start_token_server(port: int, credentials_fpath: Optional[str] = None):
+def start_token_server(port: int, credentials_fpath: str | None = None):
     """Start the OAuth token server."""
     # Load credentials
     credentials_json = os.environ.get(CREDENTIALS_ENV_VAR)
@@ -1860,7 +1859,7 @@ app = typer.Typer(help="Google Drive file operations")
 @app.command()
 def login(
     credentials_fpath: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--credentials-fpath",
             "-c",
@@ -1868,7 +1867,7 @@ def login(
         )
     ] = None,
     token_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-path",
             "-t",
@@ -1876,14 +1875,14 @@ def login(
         )
     ] = None,
     token_server: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-server",
             help="URL of token server to fetch OAuth token from (or set OAUTH_TOKEN_SERVER env var)"
         )
     ] = None,
     refresh_token: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--refresh-token",
             help="Exchange this refresh token non-interactively via the token server "
@@ -1934,7 +1933,8 @@ def login(
 
         # Try to refresh expired token
         if existing_token and existing_token.expired and existing_token.refresh_token:
-            try:
+            # A failed refresh falls through to a new OAuth flow
+            with contextlib.suppress(GoogleAuthError, OSError, ValueError):
                 existing_email = _get_stored_account_email(token_path)
                 existing_token.refresh(Request())
                 _save_token(existing_token, token_path, existing_email)
@@ -1942,8 +1942,6 @@ def login(
                 if existing_email:
                     print(f"Logged in as: {existing_email}")
                 return
-            except Exception:
-                pass  # Fall through to new OAuth flow
 
     # Run OAuth flow
     try:
@@ -1954,7 +1952,7 @@ def login(
         account_email = _get_stored_account_email(token_path)
         if account_email:
             print(f"Logged in as: {account_email}")
-    except Exception as e:
+    except (GoogleAuthError, OAuth2Error, OSError, ValueError) as e:
         print(f"Authentication failed: {e}")
         raise typer.Exit(code=1)
 
@@ -1962,7 +1960,7 @@ def login(
 @app.command()
 def whoami(
     credentials_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--credentials-path",
             "-c",
@@ -1970,7 +1968,7 @@ def whoami(
         )
     ] = None,
     token_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-path",
             "-t",
@@ -1996,18 +1994,17 @@ def whoami(
         return
 
     # Try to fetch email from API using full credentials
-    try:
+    # Without a usable token, fall through to the generic message
+    with contextlib.suppress(GoogleAuthError, OSError, ValueError):
         # whoami doesn't need token_server since it's just reading the stored email
         creds = get_credentials(credentials_path, token_path, None)
-        if creds and hasattr(creds, 'token') and creds.token:
+        if isinstance(creds, OAuthCredentials) and creds.token:
             email = _fetch_user_email(creds.token)
             if email:
                 # Update token file with email
                 _save_token(creds, token_path, email)
                 print(email)
                 return
-    except Exception:
-        pass  # Fall through to generic message
 
     print("Logged in (email not available)")
 
@@ -2016,7 +2013,7 @@ def whoami(
 def upload(
     fpath: Annotated[str, typer.Argument(help="Path to the file to upload")],
     source_mimetype: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--source-mimetype",
             "-s",
@@ -2024,7 +2021,7 @@ def upload(
         )
     ] = None,
     destination_mimetype: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--destination-mimetype",
             "-d",
@@ -2032,7 +2029,7 @@ def upload(
         )
     ] = None,
     credentials_fpath: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--credentials-fpath",
             "-c",
@@ -2040,7 +2037,7 @@ def upload(
         )
     ] = None,
     token_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-path",
             "-t",
@@ -2048,7 +2045,7 @@ def upload(
         )
     ] = None,
     mapping_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--mapping-path",
             "-m",
@@ -2063,28 +2060,28 @@ def upload(
         )
     ] = False,
     token_server: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-server",
             help="URL of token server to fetch OAuth token from (or set OAUTH_TOKEN_SERVER env var)"
         )
     ] = None,
     folder_id: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--folder-id",
             help="Parent folder ID to upload into (can be a shared drive root or folder within)"
         )
     ] = None,
     drive_id: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--drive-id",
             help="Shared drive ID (for tracking; use --folder-id for the actual destination)"
         )
     ] = None,
     drive_name: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--drive-name",
             help="Shared drive name (resolved to ID; use --folder-id for the actual destination)"
@@ -2139,7 +2136,7 @@ def export(
         )
     ] = "md",
     credentials_fpath: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--credentials-fpath",
             "-c",
@@ -2147,7 +2144,7 @@ def export(
         )
     ] = None,
     token_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-path",
             "-t",
@@ -2155,7 +2152,7 @@ def export(
         )
     ] = None,
     mapping_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--mapping-path",
             "-m",
@@ -2163,21 +2160,21 @@ def export(
         )
     ] = None,
     token_server: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-server",
             help="URL of token server to fetch OAuth token from (or set OAUTH_TOKEN_SERVER env var)"
         )
     ] = None,
     drive_id: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--drive-id",
             help="Shared drive ID (for tracking in the mapping file)"
         )
     ] = None,
     drive_name: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--drive-name",
             help="Shared drive name (resolved to ID for tracking)"
@@ -2236,7 +2233,7 @@ def share(
         )
     ] = True,
     credentials_fpath: Annotated[
-        Optional[str], 
+        str | None, 
         typer.Option(
             "--credentials-fpath", 
             "-c",
@@ -2244,7 +2241,7 @@ def share(
         )
     ] = None,
     token_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-path",
             "-t",
@@ -2252,7 +2249,7 @@ def share(
         )
     ] = None,
     mapping_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--mapping-path",
             "-m",
@@ -2260,7 +2257,7 @@ def share(
         )
     ] = None,
     token_server: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-server",
             help="URL of token server to fetch OAuth token from (or set OAUTH_TOKEN_SERVER env var)"
@@ -2301,7 +2298,7 @@ def share(
 @app.command()
 def pull(
     credentials_fpath: Annotated[
-        Optional[str], 
+        str | None, 
         typer.Option(
             "--credentials-fpath", 
             "-c",
@@ -2309,7 +2306,7 @@ def pull(
         )
     ] = None,
     token_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-path",
             "-t",
@@ -2317,7 +2314,7 @@ def pull(
         )
     ] = None,
     mapping_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--mapping-path",
             "-m",
@@ -2325,7 +2322,7 @@ def pull(
         )
     ] = None,
     token_server: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-server",
             help="URL of token server to fetch OAuth token from (or set OAUTH_TOKEN_SERVER env var)"
@@ -2361,7 +2358,7 @@ def pull(
 @app.command()
 def push(
     credentials_fpath: Annotated[
-        Optional[str], 
+        str | None, 
         typer.Option(
             "--credentials-fpath", 
             "-c",
@@ -2369,7 +2366,7 @@ def push(
         )
     ] = None,
     token_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-path",
             "-t",
@@ -2377,7 +2374,7 @@ def push(
         )
     ] = None,
     mapping_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--mapping-path",
             "-m",
@@ -2392,7 +2389,7 @@ def push(
         )
     ] = False,
     token_server: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-server",
             help="URL of token server to fetch OAuth token from (or set OAUTH_TOKEN_SERVER env var)"
@@ -2428,7 +2425,7 @@ def push(
 @app.command()
 def sync(
     credentials_fpath: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--credentials-fpath",
             "-c",
@@ -2436,7 +2433,7 @@ def sync(
         )
     ] = None,
     token_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-path",
             "-t",
@@ -2444,7 +2441,7 @@ def sync(
         )
     ] = None,
     mapping_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--mapping-path",
             "-m",
@@ -2459,7 +2456,7 @@ def sync(
         )
     ] = False,
     token_server: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-server",
             help="URL of token server to fetch OAuth token from (or set OAUTH_TOKEN_SERVER env var)"
@@ -2514,7 +2511,7 @@ def sync(
 @app.command("list-drives")
 def list_drives(
     credentials_fpath: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--credentials-fpath",
             "-c",
@@ -2522,7 +2519,7 @@ def list_drives(
         )
     ] = None,
     token_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-path",
             "-t",
@@ -2530,14 +2527,14 @@ def list_drives(
         )
     ] = None,
     token_server: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-server",
             help="URL of token server to fetch OAuth token from (or set OAUTH_TOKEN_SERVER env var)"
         )
     ] = None,
     query: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--query",
             "-q",
@@ -2587,18 +2584,18 @@ def list_drives(
             print(f"    ID: {d['id']}")
             if d.get("createdTime"):
                 print(f"    Created: {d['createdTime']}")
-            print("")
+            print()
         print(f"Total: {len(all_drives)} shared drive(s)")
 
 
 @app.command("list")
 def list_files(
     name: Annotated[
-        Optional[str],
+        str | None,
         typer.Argument(help="Only files whose name contains this text (e.g. \"Notes by Gemini\")")
     ] = None,
     credentials_fpath: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--credentials-fpath",
             "-c",
@@ -2606,7 +2603,7 @@ def list_files(
         )
     ] = None,
     token_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-path",
             "-t",
@@ -2614,14 +2611,14 @@ def list_files(
         )
     ] = None,
     token_server: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-server",
             help="URL of token server to fetch OAuth token from (or set OAUTH_TOKEN_SERVER env var)"
         )
     ] = None,
     since: Annotated[
-        Optional[str],
+        str | None,
         typer.Option("--since", help="Only files modified on or after this date (YYYY-MM-DD)")
     ] = None,
     limit: Annotated[
@@ -2686,7 +2683,7 @@ def list_files(
         print("No files. With drive.file, grant them first: gdrive pick --query \"...\"")
 
 
-def _sheets(credentials_fpath: Optional[str], token_path: Optional[str], token_server: Optional[str]):
+def _sheets(credentials_fpath: str | None, token_path: str | None, token_server: str | None):
     server_url = _get_token_server(token_server)
     if server_url:
         _fetch_token_from_server(server_url, token_path)
@@ -2695,15 +2692,15 @@ def _sheets(credentials_fpath: Optional[str], token_path: Optional[str], token_s
 
 
 _TOKEN_OPT = Annotated[
-    Optional[str],
+    str | None,
     typer.Option("--token-path", "-t", help=f"Path to the OAuth token. Default: {DEFAULT_TOKEN_PATH}")
 ]
 _SERVER_OPT = Annotated[
-    Optional[str],
+    str | None,
     typer.Option("--token-server", help="Token server URL (default: the one saved in the token file)")
 ]
 _CREDS_OPT = Annotated[
-    Optional[str],
+    str | None,
     typer.Option("--credentials-fpath", "-c", help=f"Path to credentials JSON file (or {CREDENTIALS_ENV_VAR})")
 ]
 
@@ -2787,7 +2784,7 @@ def sheet_append(
     print(json.dumps({"updatedRange": updates.get("updatedRange"), "updatedRows": updates.get("updatedRows", 0)}))
 
 
-def _presentations(credentials_fpath: Optional[str], token_path: Optional[str], token_server: Optional[str]):
+def _presentations(credentials_fpath: str | None, token_path: str | None, token_server: str | None):
     server_url = _get_token_server(token_server)
     if server_url:
         _fetch_token_from_server(server_url, token_path)
@@ -2859,13 +2856,13 @@ def slides_read(
 def slides_update(
     presentation_id: Annotated[str, typer.Argument(help="The presentation's id (from its URL)")],
     requests_json: Annotated[
-        Optional[str], typer.Option("--requests", help="JSON list of Slides API batchUpdate requests")
+        str | None, typer.Option("--requests", help="JSON list of Slides API batchUpdate requests")
     ] = None,
     requests_file: Annotated[
-        Optional[str], typer.Option("--requests-file", help="File holding the JSON requests")
+        str | None, typer.Option("--requests-file", help="File holding the JSON requests")
     ] = None,
     revision: Annotated[
-        Optional[str],
+        str | None,
         typer.Option("--revision", help="Fail instead of overwriting if the deck changed since this revision")
     ] = None,
     credentials_fpath: _CREDS_OPT = None,
@@ -2919,7 +2916,7 @@ def slides_thumbnail(
     print(output)
 
 
-def _fresh_access_token(token_path: Optional[str], token_server: Optional[str]) -> str:
+def _fresh_access_token(token_path: str | None, token_server: str | None) -> str:
     """Return a freshly refreshed access token for the saved login."""
     path = token_path or DEFAULT_TOKEN_PATH
     with open(path, "r") as f:
@@ -2938,11 +2935,11 @@ def _fresh_access_token(token_path: Optional[str], token_server: Optional[str]) 
 @app.command()
 def pick(
     file_ids: Annotated[
-        Optional[list[str]],
+        list[str] | None,
         typer.Argument(help="Drive file IDs to preselect in the Picker (optional)")
     ] = None,
     app_id: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--app-id",
             help="Cloud project number of the OAuth client (the 'app' in appNotAuthorizedToFile errors). "
@@ -2950,11 +2947,11 @@ def pick(
         )
     ] = None,
     api_key: Annotated[
-        Optional[str],
+        str | None,
         typer.Option("--api-key", help="Google API key for the Picker (or GDRIVE_PICKER_API_KEY env var)")
     ] = None,
     token_path: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--token-path",
             "-t",
@@ -2962,7 +2959,7 @@ def pick(
         )
     ] = None,
     token_server: Annotated[
-        Optional[str],
+        str | None,
         typer.Option("--token-server", help="Token server URL (default: the one saved in the token file)")
     ] = None,
     timeout: Annotated[
@@ -2970,7 +2967,7 @@ def pick(
         typer.Option("--timeout", help="Seconds to wait for a selection")
     ] = 600,
     query: Annotated[
-        Optional[str],
+        str | None,
         typer.Option("--query", "-q", help="Open the Picker already searching for this text (e.g. \"Notes by Gemini\")")
     ] = None,
 ):
@@ -2984,7 +2981,12 @@ def pick(
         python main.py pick 1WGeBWRub7X9Q3KViOQmEFr_ZWnnuB3dFxSlDArWMSuc --app-id 618941667456
         python main.py pick --query "Notes by Gemini" -t token-adc.json
     """
-    from picker import PickerSession, app_id_from_client_id, generate_picker_page, start_picker_server
+    from picker import (
+        PickerSession,
+        app_id_from_client_id,
+        generate_picker_page,
+        start_picker_server,
+    )
 
     path = token_path or DEFAULT_TOKEN_PATH
     with open(path, "r") as f:
@@ -3029,7 +3031,7 @@ def server(
         )
     ] = DEFAULT_SERVER_PORT,
     credentials_fpath: Annotated[
-        Optional[str],
+        str | None,
         typer.Option(
             "--credentials-fpath",
             "-c",
@@ -3051,7 +3053,7 @@ def server(
     """
     try:
         start_token_server(port, credentials_fpath)
-    except Exception as e:
+    except (OSError, ValueError) as e:
         print(f"Error: {e}")
         raise typer.Exit(code=1)
 

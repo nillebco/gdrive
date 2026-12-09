@@ -6,7 +6,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from picker import PickerSession, app_id_from_client_id, generate_picker_page, start_picker_server
+from picker import (
+    PickerSession,
+    app_id_from_client_id,
+    generate_picker_page,
+    start_picker_server,
+)
 
 
 def test_app_id_from_client_id():

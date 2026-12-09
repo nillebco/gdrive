@@ -1,26 +1,17 @@
 """Unit tests for token server request handling (base URL from request)."""
 
-import pytest
+
+from http.server import BaseHTTPRequestHandler
+from types import SimpleNamespace
+from typing import cast
 
 from main import _request_base_url
 
 
-def _make_handler(headers: dict, port: int = 8080):
-    """Minimal mock handler with .headers.get() and .port."""
-    class Headers:
-        def get(self, key: str, default=None):
-            return headers.get(key, default)
-
-    class Handler:
-        headers = Headers()
-        pass
-
-    h = Handler()
-    h.port = port
-    h.headers = Headers()
-    # Replace get to use our dict (Headers().get above uses the class-level Headers)
-    h.headers.get = lambda k, d=None: headers.get(k, d)
-    return h
+def _make_handler(headers: dict, port: int = 8080) -> BaseHTTPRequestHandler:
+    """Minimal stand-in for a request handler: .headers.get() and .port."""
+    stub = SimpleNamespace(port=port, headers=SimpleNamespace(get=lambda k, d=None: headers.get(k, d)))
+    return cast(BaseHTTPRequestHandler, stub)
 
 
 def test_request_base_url_uses_host() -> None:

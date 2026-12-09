@@ -1,22 +1,26 @@
 """Tests for token refresh functionality."""
+import io
 import json
-from datetime import datetime, timedelta, timezone
-from unittest.mock import Mock, patch, MagicMock
-import pytest
-from google.oauth2.credentials import Credentials as OAuthCredentials
-from google.auth.transport.requests import Request
 
 # Import functions to test
 import sys
+import urllib.error
+from datetime import UTC, datetime, timedelta
+from email.message import Message
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+from google.oauth2.credentials import Credentials as OAuthCredentials
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from main import (
+    TokenServerHandler,
+    _fetch_token_from_server,
+    _load_token,
     _refresh_token_from_server,
     _refresh_token_via_server,
-    _load_token,
-    _fetch_token_from_server,
-    TokenServerHandler,
 )
 
 
@@ -49,10 +53,9 @@ class TestTokenRefreshFromServer:
             'http://localhost:8080/auth/refresh',
             401,
             'Unauthorized',
-            {},
-            None
+            Message(),
+            io.BytesIO(json.dumps({'error': 'Invalid refresh token'}).encode('utf-8'))
         )
-        mock_error.read = lambda: json.dumps({'error': 'Invalid refresh token'}).encode('utf-8')
         
         with patch('urllib.request.urlopen', side_effect=mock_error):
             result = _refresh_token_from_server('http://localhost:8080', 'invalid_token')
@@ -61,7 +64,7 @@ class TestTokenRefreshFromServer:
 
     def test_refresh_token_from_server_network_error(self):
         """Test token refresh when network error occurs."""
-        with patch('urllib.request.urlopen', side_effect=Exception('Network error')):
+        with patch('urllib.request.urlopen', side_effect=urllib.error.URLError('Network error')):
             result = _refresh_token_from_server('http://localhost:8080', 'refresh_token_123')
         
         assert result is None
@@ -121,7 +124,7 @@ class TestLoadTokenWithServer:
     def test_load_token_with_server_valid(self, tmp_path):
         """Test loading a valid token with token_server."""
         token_path = tmp_path / "token.json"
-        expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        expiry = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
         token_data = {
             'token': 'valid_access_token',
             'refresh_token': 'refresh_token_123',
@@ -139,7 +142,7 @@ class TestLoadTokenWithServer:
     def test_load_token_without_server_needs_credentials(self, tmp_path):
         """Test loading token without server requires client credentials."""
         token_path = tmp_path / "token.json"
-        expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        expiry = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
         token_data = {
             'token': 'valid_access_token',
             'refresh_token': 'refresh_token_123',
@@ -161,7 +164,7 @@ class TestFetchTokenFromServer:
     def test_fetch_token_with_valid_existing_token(self, tmp_path):
         """Test that _fetch_token_from_server doesn't fetch when valid token exists."""
         token_path = tmp_path / "token.json"
-        expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        expiry = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
         token_data = {
             'token': 'valid_access_token',
             'refresh_token': 'refresh_token_123',
@@ -180,7 +183,7 @@ class TestFetchTokenFromServer:
     def test_fetch_token_with_expired_token_refreshes(self, tmp_path):
         """Test that _fetch_token_from_server refreshes expired token."""
         token_path = tmp_path / "token.json"
-        expiry = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        expiry = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
         token_data = {
             'token': 'expired_access_token',
             'refresh_token': 'refresh_token_123',
@@ -223,10 +226,10 @@ class TestTokenServerRefreshEndpoint:
 
     def test_refresh_endpoint_e2e(self):
         """Integration test: successful token refresh via HTTP server."""
-        import urllib.request
-        import threading
         import socketserver
+        import threading
         import time
+        import urllib.request
         
         # Mock credentials
         mock_credentials = {
@@ -243,7 +246,7 @@ class TestTokenServerRefreshEndpoint:
         # Mock the OAuth credentials refresh
         mock_creds = MagicMock(spec=OAuthCredentials)
         mock_creds.token = 'new_access_token'
-        mock_creds.expiry = datetime.now(timezone.utc) + timedelta(hours=1)
+        mock_creds.expiry = datetime.now(UTC) + timedelta(hours=1)
         
         # Start server in background thread
         server = socketserver.TCPServer(('localhost', 0), TokenServerHandler)
@@ -258,23 +261,22 @@ class TestTokenServerRefreshEndpoint:
         
         try:
             # Mock the credential refresh
-            with patch('main.OAuthCredentials.from_authorized_user_info', return_value=mock_creds):
-                with patch.object(mock_creds, 'refresh'):
-                    # Make request to refresh endpoint
-                    request_data = json.dumps({'refresh_token': 'test_refresh_token'}).encode('utf-8')
-                    req = urllib.request.Request(
-                        f'http://localhost:{server_port}/auth/refresh',
-                        data=request_data,
-                        headers={'Content-Type': 'application/json'},
-                        method='POST'
-                    )
+            with patch('main.OAuthCredentials.from_authorized_user_info', return_value=mock_creds), patch.object(mock_creds, 'refresh'):
+                # Make request to refresh endpoint
+                request_data = json.dumps({'refresh_token': 'test_refresh_token'}).encode('utf-8')
+                req = urllib.request.Request(
+                    f'http://localhost:{server_port}/auth/refresh',
+                    data=request_data,
+                    headers={'Content-Type': 'application/json'},
+                    method='POST'
+                )
                     
-                    response = urllib.request.urlopen(req, timeout=5)
-                    result = json.loads(response.read().decode('utf-8'))
+                response = urllib.request.urlopen(req, timeout=5)
+                result = json.loads(response.read().decode('utf-8'))
                     
-                    # Verify response
-                    assert 'token' in result
-                    assert result['token'] == 'new_access_token'
+                # Verify response
+                assert 'token' in result
+                assert result['token'] == 'new_access_token'
         finally:
             server.server_close()
             server_thread.join(timeout=1)

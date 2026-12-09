@@ -2,12 +2,14 @@
 Unit tests for the Token Server Adapter.
 """
 
-import unittest
-from unittest.mock import Mock, patch, MagicMock
+import io
 import json
-from datetime import datetime, timedelta
-import sys
 import os
+import sys
+import unittest
+import urllib.error
+from email.message import Message
+from unittest.mock import MagicMock, Mock, patch
 
 # Add parent directory to path to import the adapter
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -43,7 +45,7 @@ class TestServerTypeDetection(unittest.TestCase):
             # Second call (/api/ping) succeeds
             def urlopen_side_effect(req, timeout=None):
                 if '/health' in str(req.full_url if hasattr(req, 'full_url') else req):
-                    raise Exception("Not found")
+                    raise urllib.error.URLError("Not found")
                 else:
                     mock_response = MagicMock()
                     mock_response.status = 200
@@ -63,7 +65,7 @@ class TestServerTypeDetection(unittest.TestCase):
         adapter = TokenServerAdapter("http://localhost:9999")
         
         with patch('urllib.request.urlopen') as mock_urlopen:
-            mock_urlopen.side_effect = Exception("Connection refused")
+            mock_urlopen.side_effect = urllib.error.URLError("Connection refused")
             
             server_type = adapter.detect_server_type()
             
@@ -105,6 +107,7 @@ class TestRefreshToken(unittest.TestCase):
             result = adapter.refresh_token('refresh_token_123')
             
             self.assertEqual(result, expected_response)
+            assert result is not None
             self.assertEqual(result['token'], 'ya29.new_access_token')
 
     def test_refresh_token_nextjs_server(self):
@@ -127,7 +130,7 @@ class TestRefreshToken(unittest.TestCase):
             result = adapter.refresh_token('refresh_token_123')
             
             # Should transform Next.js format to standard format
-            self.assertIsNotNone(result)
+            assert result is not None
             self.assertEqual(result['token'], 'ya29.new_access_token')
             self.assertIn('expiry', result)
 
@@ -140,9 +143,8 @@ class TestRefreshToken(unittest.TestCase):
             import urllib.error
             error_response = json.dumps({'error': 'invalid_grant'})
             http_error = urllib.error.HTTPError(
-                'url', 401, 'Unauthorized', {}, MagicMock()
+                'url', 401, 'Unauthorized', Message(), io.BytesIO(error_response.encode('utf-8'))
             )
-            http_error.read = Mock(return_value=error_response.encode('utf-8'))
             mock_urlopen.side_effect = http_error
             
             result = adapter.refresh_token('invalid_refresh_token')
@@ -155,7 +157,7 @@ class TestRefreshToken(unittest.TestCase):
         adapter._server_type = "gdrive"
         
         with patch('urllib.request.urlopen') as mock_urlopen:
-            mock_urlopen.side_effect = Exception("Network error")
+            mock_urlopen.side_effect = urllib.error.URLError("Network error")
             
             result = adapter.refresh_token('refresh_token_123')
             
@@ -221,18 +223,16 @@ class TestNextjsManualFlow(unittest.TestCase):
         """A failed exchange (e.g. wrong OAuth client) raises a clear error."""
         adapter = TokenServerAdapter("https://ogd.richardxiong.com")
         adapter._server_type = "nextjs"
-        with patch.object(adapter, "_refresh_token_nextjs_server", return_value=None):
-            with self.assertRaises(RuntimeError) as ctx:
-                adapter._build_token_from_refresh("1//tokenfromwrongclient")
+        with patch.object(adapter, "_refresh_token_nextjs_server", return_value=None), self.assertRaises(RuntimeError) as ctx:
+            adapter._build_token_from_refresh("1//tokenfromwrongclient")
         self.assertIn("different OAuth client", str(ctx.exception))
 
     def test_non_interactive_stdin_does_not_loop(self):
         """Without a supplied token and a non-tty stdin, fail fast (no infinite loop)."""
         adapter = TokenServerAdapter("https://ogd.richardxiong.com")
         adapter._server_type = "nextjs"
-        with patch("sys.stdin.isatty", return_value=False), patch("webbrowser.open"):
-            with self.assertRaises(RuntimeError):
-                adapter._fetch_token_nextjs_server()
+        with patch("sys.stdin.isatty", return_value=False), patch("webbrowser.open"), self.assertRaises(RuntimeError):
+            adapter._fetch_token_nextjs_server()
 
 
 if __name__ == '__main__':

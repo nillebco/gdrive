@@ -11,12 +11,13 @@ Usage:
 """
 
 import argparse
+import contextlib
 import json
 import sys
-import webbrowser
-from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import parse_qs, urlparse, unquote
 import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
 
 DEFAULT_SERVER_URL = "http://localhost:8080"
 CALLBACK_PORT = 9999
@@ -75,8 +76,8 @@ class CallbackHandler(BaseHTTPRequestHandler):
 
 def check_health(server_url: str) -> bool:
     """Test the health endpoint."""
-    import urllib.request
     import urllib.error
+    import urllib.request
 
     url = f"{server_url}/health"
     print(f"\n1. Testing health endpoint: {url}")
@@ -92,7 +93,7 @@ def check_health(server_url: str) -> bool:
                 return False
     except urllib.error.URLError as e:
         print(f"   ✗ Failed to connect: {e}")
-        print(f"   → Make sure the token server is running: python main.py server --port 8080")
+        print("   → Make sure the token server is running: python main.py server --port 8080")
         return False
 
 
@@ -100,7 +101,7 @@ def check_auth_url(server_url: str, callback_url: str) -> str:
     """Test generating an auth URL."""
     from urllib.parse import quote
 
-    print(f"\n2. Testing auth URL generation")
+    print("\n2. Testing auth URL generation")
 
     # Construct the auth URL (same logic as token_server_client.py)
     auth_url = f"{server_url}/auth/start?callback={quote(callback_url)}&session=test-state-123"
@@ -115,7 +116,7 @@ def check_full_flow(server_url: str) -> bool:
     """Test the full OAuth flow with a local callback server."""
     callback_url = f"http://localhost:{CALLBACK_PORT}/callback"
 
-    print(f"\n3. Testing full OAuth flow")
+    print("\n3. Testing full OAuth flow")
     print(f"   Starting local callback server on port {CALLBACK_PORT}...")
 
     # Start callback server
@@ -127,16 +128,14 @@ def check_full_flow(server_url: str) -> bool:
     # Generate auth URL
     auth_url = check_auth_url(server_url, callback_url)
 
-    print(f"\n   Opening browser for authentication...")
+    print("\n   Opening browser for authentication...")
     print(f"   If browser doesn't open, visit: {auth_url}")
 
-    try:
+    with contextlib.suppress(webbrowser.Error):
         webbrowser.open(auth_url)
-    except Exception:
-        pass
 
-    print(f"\n   Waiting for OAuth callback (complete auth in browser)...")
-    print(f"   Press Ctrl+C to cancel\n")
+    print("\n   Waiting for OAuth callback (complete auth in browser)...")
+    print("   Press Ctrl+C to cancel\n")
 
     try:
         server_thread.join(timeout=120)  # 2 minute timeout
@@ -147,7 +146,7 @@ def check_full_flow(server_url: str) -> bool:
 
     if CallbackHandler.received_token:
         print("\n   ✓ Full flow completed successfully!")
-        print(f"\n   Token received:")
+        print("\n   Token received:")
         # Print token info (redacted)
         token = CallbackHandler.received_token
         print(f"   - access_token: {token.get('token', 'N/A')[:20]}...")
@@ -247,7 +246,7 @@ def main():
     else:
         print("\n" + "-" * 60)
         print("To test the full OAuth flow, run with --full-flow flag:")
-        print(f"  python test_token_server.py --full-flow")
+        print("  python test_token_server.py --full-flow")
         print("-" * 60)
         print("\n✓ Basic tests passed!")
 
