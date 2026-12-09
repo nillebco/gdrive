@@ -12,11 +12,10 @@
   },
   "dependencies": {
     "commander": "^12.1.0",
-    "googleapis": "^144.0.0",
+    "googleapis": "^191.0.0",
     "open": "^10.1.0"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.0.0"
   }
 }
-
