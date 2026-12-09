@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import http from 'http';
 import crypto from 'crypto';
-import { URL } from 'url';
+import { URL, fileURLToPath } from 'url';
 import readline from 'readline';
 import open from 'open';
 import { google } from 'googleapis';
@@ -356,6 +356,15 @@ function loadToken(tokenPath = null) {
 }
 
 /**
+ * The token server a token was obtained from (saved in the token at login).
+ * @param {string|null} tokenPath - Optional path to token file
+ * @returns {string|null} Token server URL, or null
+ */
+function savedTokenServer(tokenPath = null) {
+  return loadToken(tokenPath)?.token_server || null;
+}
+
+/**
  * Normalize token format to ensure both 'expiry' and 'expiry_date' fields.
  * @param {object} token - Token data
  * @returns {object} Normalized token
@@ -618,7 +627,7 @@ async function getCredentialsFromDict(data, tokenPath = null, tokenServer = null
  */
 async function getCredentials(fpath = null, tokenPath = null, tokenServer = null) {
   // If using token server, try to load existing token first (no credentials file needed)
-  const serverUrl = tokenServer || getTokenServer(null);
+  const serverUrl = tokenServer || getTokenServer(null) || savedTokenServer(tokenPath);
   if (serverUrl) {
     // Try to load existing token
     const tokenData = loadToken(tokenPath);
@@ -2417,7 +2426,11 @@ program
     }
   });
 
-program.parse();
+// Run the CLI only when executed (directly or through a bin symlink), not when imported
+const invokedPath = process.argv[1] ? fs.realpathSync(process.argv[1]) : null;
+if (invokedPath === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  program.parse();
+}
 
 // Export functions for programmatic use
 export {
@@ -2428,6 +2441,7 @@ export {
   pushAll,
   getCredentials,
   loadToken,
+  savedTokenServer,
   saveToken,
   loadMapping,
   saveMapping,

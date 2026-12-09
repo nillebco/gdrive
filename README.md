@@ -57,7 +57,7 @@ Dependencies are **automatically installed** on first run:
 ### Prerequisites
 
 - **Python**: Requires [uv](https://docs.astral.sh/uv/) to be installed
-- **Node.js**: Requires [Node.js](https://nodejs.org/) (v18+) and npm
+- **Node.js**: Requires [Node.js](https://nodejs.org/) (v22+) and npm
 
 ## Authentication
 
@@ -152,6 +152,7 @@ If your organization runs a token server, you don't need your own Google Cloud c
 ```
 
 This opens a browser for Google authentication via the shared server.
+The token file remembers the server, so later commands refresh through it without `--token-server` (Python and Node.js).
 
 ## Commands
 
@@ -497,6 +498,23 @@ Sync all documents: first pull (re-export), then push (re-upload). Combines both
 ### list-drives
 
 List all shared drives accessible to the user.
+
+> **Limitation: `list-drives` fails with tokens from a token server such as `connect.nilleb.com`**
+> (`Request had insufficient authentication scopes` / `insufficientPermissions`).
+> This tool only asks Google for the `drive.file` scope: it reaches the files it created or that you
+> granted with `pick`, nothing else. Listing shared drives (`drives.list`) needs the `drive.readonly` or
+> `drive` scope, which neither the token server nor the CLI requests.
+>
+> To make it work you need all three:
+> 1. **Your own OAuth client** (`-c credentials.json`): the shared token server's client is limited to `drive.file`.
+> 2. **The broader scope on that client's consent screen**: `drive.readonly` is a *restricted* scope. An *Internal*
+>    app in your own Google Workspace can use it right away; an *External* app needs Google's verification
+>    (and a security assessment) before anyone but its test users can grant it.
+> 3. **A code change**: `SCOPES` in `python/main.py` and `nodejs/main.js` is fixed to `drive.file`, so the CLI
+>    must request `drive.readonly` too, and you log in again (`./cli login -c credentials.json`) to get a new token.
+>
+> Without those, open the shared drive in the browser and copy its id from the URL
+> (`https://drive.google.com/drive/folders/<drive id>`) for `upload --drive-id`.
 
 ```bash
 ./cli [--node] list-drives [options]

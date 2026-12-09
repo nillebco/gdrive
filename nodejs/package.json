@@ -8,7 +8,8 @@
     "gdrive-upload": "./main.js"
   },
   "scripts": {
-    "start": "node main.js"
+    "start": "node main.js",
+    "test": "node --test tests/"
   },
   "dependencies": {
     "commander": "^12.1.0",
