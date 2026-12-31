@@ -255,6 +255,13 @@ Start an OAuth token server that allows users without their own Google Cloud cre
 3. Users click "Sign in with Google" and authorize the application
 4. The token is displayed for manual copying, or automatically received when using `--token-server`
 
+**Callback allowlist (security):** `/auth/start?callback=…` only accepts loopback URLs
+(`http://127.0.0.1:<port>/…`, `http://localhost:<port>/…`, `http://[::1]:<port>/…`)
+by default. Any other callback origin must be listed in `OAUTH_CALLBACK_ALLOWLIST`
+(comma-separated origins, e.g. `https://mcp.example.com`), otherwise the server
+answers `400 Invalid callback URL.` — without this, a crafted link could redirect
+the finished token to an attacker's site after the user consents.
+
 **Using the server from CLI:**
 
 ```bash

@@ -47,6 +47,43 @@ DEFAULT_SERVER_PORT = 8080
 # Token server: in-memory store for pending OAuth sessions
 pending_sessions: dict[str, dict] = {}
 
+# Loopback callbacks are the CLI/MCP local listener (http://127.0.0.1:<port>/…,
+# http://localhost:…). Anything else must be listed in OAUTH_CALLBACK_ALLOWLIST
+# (comma-separated origins), so a crafted /auth/start link cannot redirect the
+# token to an attacker's site after the owner consents.
+_CALLBACK_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_CALLBACK_ENV_VAR = "OAUTH_CALLBACK_ALLOWLIST"
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._~-]{1,128}$")
+
+
+def _callback_allowed(callback: str | None) -> bool:
+    """True when the callback may receive the token (loopback or allowlisted)."""
+    if not callback:
+        return True  # no external callback: the success page is shown instead
+    try:
+        parsed = urlparse(callback)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if parsed.username or parsed.password:
+        return False  # no credentials in a callback URL
+    if parsed.hostname.lower() in _CALLBACK_LOOPBACK_HOSTS:
+        return True
+    allowlist = {
+        origin.strip().rstrip("/").lower()
+        for origin in os.environ.get(_CALLBACK_ENV_VAR, "").split(",")
+        if origin.strip()
+    }
+    return f"{parsed.scheme}://{parsed.netloc}".lower() in allowlist
+
+
+def _valid_session_id(session_id: str | None) -> str:
+    """Keep a well-formed caller session id (echoed back as OAuth state), else mint one."""
+    if session_id and _SESSION_ID_RE.match(session_id):
+        return session_id
+    return secrets.token_hex(16)
+
 
 def _get_token_server(token_server: str | None) -> str | None:
     """Get token server URL from CLI option or environment variable."""
@@ -1614,7 +1651,13 @@ class TokenServerHandler(BaseHTTPRequestHandler):
             if parsed.path == '/auth/start':
                 params = parse_qs(parsed.query)
                 callback = params.get('callback', [None])[0]
-                session_id = params.get('session', [secrets.token_hex(16)])[0]
+                if not _callback_allowed(callback):
+                    self._send_html(
+                        _generate_landing_page(base_url, "Invalid callback URL."),
+                        status=400,
+                    )
+                    return
+                session_id = _valid_session_id(params.get('session', [None])[0])
                 
                 # Store callback URL for this session
                 pending_sessions[session_id] = {

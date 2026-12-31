@@ -27,6 +27,43 @@ const DEFAULT_SERVER_PORT = 8080;
 // Token server: in-memory store for pending OAuth sessions
 const pendingSessions = new Map();
 
+// Loopback callbacks are the CLI/MCP local listener (http://127.0.0.1:<port>/…,
+// http://localhost:…). Anything else must be listed in OAUTH_CALLBACK_ALLOWLIST
+// (comma-separated origins), so a crafted /auth/start link cannot redirect the
+// token to an attacker's site after the owner consents.
+const CALLBACK_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * True when the callback may receive the token (loopback or allowlisted origin).
+ * @param {string|null} callback
+ * @returns {boolean}
+ */
+function callbackAllowed(callback) {
+  if (!callback) {
+    return true; // no external callback: the success page is shown instead
+  }
+  let parsed;
+  try {
+    parsed = new URL(callback);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return false;
+  }
+  if (parsed.username || parsed.password) {
+    return false; // no credentials in a callback URL
+  }
+  if (CALLBACK_LOOPBACK_HOSTS.has(parsed.hostname)) {
+    return true;
+  }
+  const allowlist = (process.env.OAUTH_CALLBACK_ALLOWLIST || '')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, '').toLowerCase())
+    .filter(Boolean);
+  return allowlist.includes(parsed.origin.toLowerCase());
+}
+
 /**
  * Get token server URL from CLI option or environment variable.
  * @param {string|undefined} tokenServer - CLI option value
@@ -2134,7 +2171,15 @@ async function startTokenServer(port, credentialsFpath = null) {
       // Start OAuth flow
       if (url.pathname === '/auth/start') {
         const callback = url.searchParams.get('callback');
-        const sessionId = url.searchParams.get('session') || crypto.randomBytes(16).toString('hex');
+        if (!callbackAllowed(callback)) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(generateLandingPage(baseUrl, 'Invalid callback URL.'));
+          return;
+        }
+        const requestedSession = url.searchParams.get('session');
+        const sessionId = requestedSession && /^[A-Za-z0-9._~-]{1,128}$/.test(requestedSession)
+          ? requestedSession
+          : crypto.randomBytes(16).toString('hex');
         
         // Store callback URL for this session
         pendingSessions.set(sessionId, { callback, timestamp: Date.now() });
